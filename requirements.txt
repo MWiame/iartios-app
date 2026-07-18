@@ -1,0 +1,11 @@
+PyQt6
+lottie==0.7.2
+ollama
+pyautogui
+requests
+SpeechRecognition
+sounddevice
+google-generativeai
+pyobjc-framework-AVFoundation==12.2.1
+pyobjc-framework-Vision==12.2.1
+pyobjc-framework-libdispatch==12.2.1

@@ -1,0 +1,60 @@
+{
+  "name": "iArtios Desktop",
+  "source": "iArtios web identity",
+  "colors": {
+    "background": "#061B35",
+    "background_deep": "#041426",
+    "sidebar": "#07182D",
+    "surface": "#0B2440",
+    "surface_hover": "#102E50",
+    "surface_soft": "#0C2948",
+    "border": "#173B5E",
+    "border_focus": "#0EA5E9",
+    "text": "#EFF6FF",
+    "muted": "#93C5FD",
+    "muted_dim": "#6F8EAD",
+    "accent": "#0EA5E9",
+    "accent_deep": "#075985",
+    "blue": "#2563EB",
+    "cyan": "#38BDF8",
+    "green": "#22C55E",
+    "gold": "#F4C542",
+    "danger": "#FB7185",
+    "success": "#4ADE80"
+  },
+  "light_colors": {
+    "background": "#FFFFFF",
+    "background_deep": "#FFFFFF",
+    "sidebar": "#FFFFFF",
+    "surface": "#FFFFFF",
+    "surface_hover": "#F4FAFF",
+    "surface_soft": "#F8FCFF",
+    "border": "#C9E1F3",
+    "border_focus": "#0EA5E9",
+    "text": "#0F172A",
+    "muted": "#53627B",
+    "muted_dim": "#7A8BA0",
+    "accent": "#0EA5E9",
+    "accent_deep": "#075985",
+    "blue": "#2563EB",
+    "cyan": "#38BDF8",
+    "green": "#22C55E",
+    "gold": "#F4C542",
+    "danger": "#E11D48",
+    "success": "#15803D"
+  },
+  "radii": {
+    "small": 10,
+    "medium": 14,
+    "large": 20,
+    "pill": 999
+  },
+  "lottie": {
+    "reference": "newlogo.json",
+    "width": 24,
+    "height": 24,
+    "frame_rate": 60,
+    "primary_rgb": [0.0314, 0.3412, 0.6275, 1],
+    "ink_rgb": [0.0288, 0.061, 0.0912, 1]
+  }
+}
