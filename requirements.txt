@@ -2,10 +2,15 @@ PyQt6
 lottie==0.7.2
 ollama
 pyautogui
+pyperclip
+opencv-python
+mediapipe
 requests
 SpeechRecognition
 sounddevice
 google-generativeai
-pyobjc-framework-AVFoundation==12.2.1
-pyobjc-framework-Vision==12.2.1
-pyobjc-framework-libdispatch==12.2.1
+# Apple Vision est utilisé uniquement sur macOS. Windows et Linux utilisent
+# OpenCV + MediaPipe pour le même mode Touchless.
+pyobjc-framework-AVFoundation==12.2.1; sys_platform == "darwin"
+pyobjc-framework-Vision==12.2.1; sys_platform == "darwin"
+pyobjc-framework-libdispatch==12.2.1; sys_platform == "darwin"

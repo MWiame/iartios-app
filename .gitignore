@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+.DS_Store
+venv/
+build/
+dist/
+packaged/
+backend_bin/
+iArtios.app/
+iartios_debug.log
+~$*.docx

@@ -1,6 +1,6 @@
 # iArtios Desk
 
-An intelligent desktop assistant for macOS, built with Python and PyQt6.
+An intelligent cross-platform desktop assistant for macOS, Windows and Linux, built with Python and PyQt6.
 
 iArtios turns natural-language requests into helpful desktop actions: it can chat, open apps and websites, create files and folders, draft documents, and assist with on-screen tasks—all from one animated desktop interface.
 
@@ -14,7 +14,7 @@ iArtios turns natural-language requests into helpful desktop actions: it can cha
 - File and folder creation, search, and document workflows
 - AI-powered chat with local Ollama and optional cloud providers
 - Optional visual assistance for understanding what is on screen
-- Touchless interaction and macOS-native integrations
+- Touchless hand interaction on macOS, Windows and Linux
 - Conversation history and animated Lottie-based UI details
 
 ## Tech Stack
@@ -25,7 +25,7 @@ iArtios turns natural-language requests into helpful desktop actions: it can cha
 - Groq API and Google Gemini API (optional)
 - SpeechRecognition and sounddevice
 - PyAutoGUI
-- Apple Vision and AVFoundation frameworks
+- OpenCV and MediaPipe for cross-platform hand tracking
 
 ## Getting Started
 
@@ -38,9 +38,18 @@ cd iartios-desk
 
 ### 2. Create and activate a virtual environment
 
+macOS / Linux:
+
 ```bash
 python3 -m venv venv
 source venv/bin/activate
+```
+
+Windows (PowerShell):
+
+```powershell
+py -m venv venv
+.\venv\Scripts\Activate.ps1
 ```
 
 ### 3. Install dependencies
@@ -73,13 +82,17 @@ ollama pull llama3.2:3b
 
 ### 5. Run the app
 
-```bash
-python3 main.py
-```
+macOS / Linux: `python3 main.py`
 
-## macOS Permissions
+Windows: `py main.py`
 
-Some features require macOS permissions. When prompted, allow access to:
+To create a distributable version, build separately on each target operating
+system with PyInstaller. A macOS build produces an `.app`; Windows and Linux
+produce their native executable format.
+
+## System permissions
+
+Some features require permissions from the operating system. When prompted, allow access to:
 
 - **Microphone** for voice dictation
 - **Camera** for touchless hand interaction
@@ -101,7 +114,7 @@ Some features require macOS permissions. When prompted, allow access to:
 
 ## Status
 
-This is an actively evolving personal project. The current version is designed primarily for macOS.
+This is an actively evolving personal project. The application targets macOS, Windows and Linux. Automated UI actions can still vary according to the installed applications and each operating system's permissions.
 
 ## License
 

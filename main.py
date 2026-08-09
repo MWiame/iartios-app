@@ -9,6 +9,10 @@ import subprocess
 import threading
 import time
 import traceback
+import http.server
+import socketserver
+import webbrowser
+import urllib.parse
 from pathlib import Path
 from agent import traiter_commande
 from touchless import TouchlessWorker
@@ -16,17 +20,17 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QBoxLayout,
     QLineEdit, QPushButton, QLabel, QStackedWidget, QScrollArea, QCalendarWidget,
     QFrame, QListWidget, QListWidgetItem, QGraphicsDropShadowEffect, QDialog,
-    QGraphicsOpacityEffect, QSizePolicy, QGridLayout
+    QGraphicsOpacityEffect, QSizePolicy, QGridLayout, QDateTimeEdit
 )
 from PyQt6.QtCore import (
     Qt, QPoint, QPointF, QSize, QThread, pyqtSignal, QTimer, QRect, QRectF,
-    QElapsedTimer, QVariantAnimation, QPropertyAnimation, QEasingCurve, QDate, QTime,
+    QElapsedTimer, QVariantAnimation, QPropertyAnimation, QEasingCurve, QDate, QTime, QDateTime,
     QCoreApplication,
     pyqtProperty
 )
 from PyQt6.QtGui import (
     QPainter, QColor, QFont, QFontDatabase, QFontMetricsF,
-    QPainterPath, QLinearGradient, QIcon, QPixmap, QPen, QBrush, QCursor
+    QPainterPath, QLinearGradient, QRadialGradient, QIcon, QPixmap, QPen, QBrush, QCursor, QPolygonF
 )
 from PyQt6.QtSvg import QSvgRenderer
 from lottie.exporters.svg import export_svg
@@ -38,7 +42,85 @@ import requests
 # ----------------------------------------------------------------
 BACKEND_URL = "http://127.0.0.1:5000"
 
+# ----------------------------------------------------------------
+# Backend embarqué : on lance l'exécutable Flask compilé (backend_bin/)
+# automatiquement au démarrage, pour que l'utilisateur n'ait jamais besoin
+# d'ouvrir un terminal ou d'installer quoi que ce soit d'autre.
+# ----------------------------------------------------------------
+_BACKEND_PROCESS = None
 
+
+def _backend_executable_path():
+    """Chemin de l'exécutable backend, que l'app soit lancée depuis les
+    sources (python3 main.py) ou depuis le .app packagé par PyInstaller."""
+    if getattr(sys, "frozen", False):
+        base_dir = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    else:
+        base_dir = ASSET_DIR
+    name = "iartios-backend.exe" if sys.platform.startswith("win") else "iartios-backend"
+    return base_dir / "backend_bin" / name
+
+
+def _backend_already_running():
+    try:
+        response = requests.get(f"{BACKEND_URL}/historique", params={"utilisateur_id": 0}, timeout=0.5)
+        return response.status_code in (200, 400, 404)
+    except requests.exceptions.RequestException:
+        return False
+
+
+def start_embedded_backend():
+    """Démarre le backend local s'il n'est pas déjà lancé."""
+    global _BACKEND_PROCESS
+
+    if _backend_already_running():
+        log_debug("Backend déjà actif, pas de nouveau lancement.")
+        return
+
+    executable = _backend_executable_path()
+    if not executable.exists():
+        log_debug(f"Backend embarqué introuvable à {executable} (mode développement sans build ?)")
+        return
+
+    try:
+        _BACKEND_PROCESS = subprocess.Popen(
+            [str(executable)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        log_debug(f"Backend embarqué démarré (PID {_BACKEND_PROCESS.pid}).")
+    except OSError as error:
+        log_debug(f"Impossible de démarrer le backend embarqué : {error}")
+ 
+
+def stop_embedded_backend():
+    global _BACKEND_PROCESS
+    if _BACKEND_PROCESS is None:
+        return
+    try:
+        _BACKEND_PROCESS.terminate()
+        _BACKEND_PROCESS.wait(timeout=3)
+    except Exception:
+        try:
+            _BACKEND_PROCESS.kill()
+        except Exception:
+            pass
+    _BACKEND_PROCESS = None
+    
+    
+def request_with_retry(method, url, retries=20, delay=0.5, **kwargs):
+    """Réessaie automatiquement en cas d'erreur de connexion, pour laisser
+    le temps au backend embarqué de finir de démarrer sans afficher
+    d'erreur inutile juste après le lancement de l'app."""
+    last_error = None
+    for attempt in range(retries):
+        try:
+            return method(url, **kwargs)
+        except requests.exceptions.ConnectionError as error:
+            last_error = error
+            time.sleep(delay)
+    raise last_error
+    
 def response_payload(response):
     try:
         return response.json()
@@ -259,6 +341,25 @@ def normalize_history_entries(payload):
                 "conversation": str(question),
                 "resultat": str(resultat),
             }
+            # Les versions récentes du backend peuvent conserver le fil complet.
+            # On reste compatible avec les anciennes entrées (un seul échange).
+            messages = entry.get("messages")
+            if isinstance(messages, list):
+                normalized_messages = []
+                for message in messages:
+                    if not isinstance(message, dict):
+                        continue
+                    text = str(message.get("conversation") or message.get("question") or "")
+                    answer = str(message.get("resultat") or message.get("reponse") or "")
+                    reply = str(message.get("message") or "")
+                    if text or answer or reply:
+                        normalized_messages.append({
+                            "conversation": text,
+                            "resultat": answer,
+                            "message": reply,
+                        })
+                if normalized_messages:
+                    normalized["messages"] = normalized_messages
             for field in ("id", "history_id", "historique_id"):
                 if entry.get(field) not in (None, ""):
                     normalized["id"] = entry.get(field)
@@ -297,6 +398,7 @@ def save_backend_history_entry(account, entry):
             "commande": entry.get("conversation", ""),
             "resultat": entry.get("resultat", ""),
             "reponse": entry.get("resultat", ""),
+            "messages": entry.get("messages", []),
         }, timeout=5)
         if response.status_code not in {200, 201}:
             return None
@@ -304,6 +406,46 @@ def save_backend_history_entry(account, entry):
         return payload.get("id") if isinstance(payload, dict) else None
     except requests.exceptions.RequestException:
         return None
+
+
+def update_backend_history_entry(account, entry):
+    """Met à jour le fil distant sans créer une nouvelle ligne d'historique."""
+    user_id = account_user_id(account)
+    history_id = entry.get("id") or entry.get("history_id") or entry.get("historique_id")
+    if not user_id or not history_id:
+        return False
+
+    payload = {
+        "utilisateur_id": user_id,
+        "user_id": user_id,
+        "conversation": entry.get("conversation", ""),
+        "commande": entry.get("conversation", ""),
+        "resultat": entry.get("resultat", ""),
+        "reponse": entry.get("resultat", ""),
+        "messages": entry.get("messages", []),
+    }
+    for method in (requests.patch, requests.put):
+        try:
+            response = method(f"{BACKEND_URL}/historique/item/{history_id}", json=payload, timeout=5)
+            if response.status_code in {200, 204}:
+                return True
+        except requests.exceptions.RequestException:
+            return False
+    return False
+
+
+def update_backend_history_async(account, entry):
+    """Synchronise un fil enrichi sans bloquer l'interface Qt."""
+    account_snapshot = dict(account or {})
+    entry_snapshot = {
+        **dict(entry or {}),
+        "messages": [dict(message) for message in (entry or {}).get("messages", []) if isinstance(message, dict)],
+    }
+    threading.Thread(
+        target=update_backend_history_entry,
+        args=(account_snapshot, entry_snapshot),
+        daemon=True,
+    ).start()
 
 
 def delete_backend_history_entry(account, entry=None, clear_all=False):
@@ -509,6 +651,37 @@ QPushButton#link:hover {
     text-decoration: underline;
 }
 
+QPushButton#googleButton {
+    background-color: __SURFACE__;
+    color: __TEXT__;
+    border: 1px solid __BORDER__;
+    border-radius: 15px;
+    padding: 12px 16px;
+    font-size: 14px;
+    font-weight: 700;
+}
+
+QPushButton#googleButton:hover {
+    background-color: __SURFACE_HOVER__;
+    border: 1px solid __CYAN__;
+    color: __CYAN__;
+}
+
+QPushButton#forgotPassword {
+    background: transparent;
+    color: __MUTED__;
+    border: none;
+    padding: 3px;
+    font-size: 13px;
+    font-weight: 650;
+    text-align: center;
+}
+
+QPushButton#forgotPassword:hover {
+    color: __CYAN__;
+   
+}
+
 QPushButton#datePicker {
     background-color: __SURFACE_SOFT__;
     color: __TEXT__;
@@ -607,9 +780,13 @@ QFrame#sidebar {
 }
 
 QFrame#composer {
-    background-color: __SURFACE__;
+    background-color: __SURFACE_SOFT__;
     border: 1px solid __BORDER__;
-    border-radius: 18px;
+    border-radius: 16px;
+}
+
+QFrame#composer:hover {
+    border: 1px solid __BORDER_FOCUS__;
 }
 
 QFrame#processStrip {
@@ -637,25 +814,41 @@ QLabel#processMeta {
 }
 
 QFrame#accountPanel {
-    background-color: __SURFACE_SOFT__;
-    border: 1px solid __BORDER__;
-    border-radius: 22px;
+    background: transparent;
+    border: none;
 }
 
 QFrame#accountPanel:hover {
-    border: 1px solid __ACCENT__;
+    border: none;
 }
 
-QFrame#miniCard {
-    background-color: __SURFACE__;
-    border: 1px solid __BORDER__;
-    border-radius: 16px;
+QFrame#settingsField {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid __BORDER__;
 }
 
-QFrame#historyPreview {
-    background-color: __SURFACE__;
-    border: 1px solid __BORDER__;
-    border-radius: 16px;
+QFrame#settingsField:hover {
+    border-bottom: 1px solid __ACCENT__;
+}
+
+QFrame#activityRail {
+    background: transparent;
+    border: none;
+    border-left: 2px solid __CYAN__;
+}
+
+QFrame#settingsField QLineEdit {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 2px 0 9px 0;
+    font-size: 15px;
+}
+
+QFrame#settingsField QLineEdit:focus {
+    background: transparent;
+    border: none;
 }
 
 QLabel#sectionTitle {
@@ -792,30 +985,25 @@ QListWidget::item:selected {
 }
 
 QFrame#bubbleUser {
-    background: qlineargradient(
-        x1: 0, y1: 0, x2: 1, y2: 1,
-        stop: 0 __ACCENT__, stop: 0.62 __BLUE__, stop: 1 __GREEN__
-    );
-    border-radius: 16px;
-    border-bottom-right-radius: 4px;
+    background: transparent;
+    border: none;
+    border-right: 3px solid __ACCENT__;
 }
 
 QFrame#bubbleAgent {
-    background-color: __SURFACE_SOFT__;
-    border-radius: 16px;
-    border-bottom-left-radius: 4px;
-    border: 1px solid __BORDER__;
+    background: transparent;
+    border: none;
+    border-left: 3px solid __CYAN__;
 }
 
 QFrame#bubbleTyping {
-    background-color: __SURFACE_SOFT__;
-    border-radius: 16px;
-    border-bottom-left-radius: 4px;
-    border: 1px solid __BORDER__;
+    background: transparent;
+    border: none;
+    border-left: 3px solid __BORDER_FOCUS__;
 }
 
 QLabel#bubbleTextUser {
-    color: white;
+    color: __TEXT__;
     font-size: 14px;
     background: transparent;
 }
@@ -1097,6 +1285,212 @@ class AnimatedModeButton(QPushButton):
         painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
 
 
+class ModeIconButton(QPushButton):
+    """Icône de mode compacte avec une animation douce au survol et à l'activation."""
+
+    def __init__(self, icon, tooltip, accent, checkable=True, parent=None):
+        super().__init__("", parent)
+        self.icon = icon
+        self.accent = accent
+        self._hover = 0.0
+        self.setToolTip(tooltip)
+        self.setCheckable(checkable)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(46, 46)
+        self._hover_animation = QVariantAnimation(self)
+        self._hover_animation.setDuration(180)
+        self._hover_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_animation.valueChanged.connect(self._set_hover)
+        self.toggled.connect(lambda _checked: self.update())
+
+    def _set_hover(self, value):
+        self._hover = float(value)
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover_animation.stop()
+        self._hover_animation.setStartValue(self._hover)
+        self._hover_animation.setEndValue(1.0)
+        self._hover_animation.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_animation.stop()
+        self._hover_animation.setStartValue(self._hover)
+        self._hover_animation.setEndValue(0.0)
+        self._hover_animation.start()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        accent = QColor(self.accent)
+        if self.isChecked():
+            fill = QColor(accent)
+            fill.setAlpha(220)
+            pen = QColor("#FFFFFF")
+            icon_color = QColor("#FFFFFF")
+        else:
+            fill = QColor(COLORS["surface_hover"] if self._hover else COLORS["surface_soft"])
+            pen = QColor(accent if self._hover else COLORS["border"])
+            icon_color = QColor(COLORS["text"])
+        painter.setPen(QPen(pen, 1.2 + self._hover))
+        painter.setBrush(fill)
+        painter.drawEllipse(rect)
+        if self._hover and not self.isChecked():
+            glow = QColor(accent)
+            glow.setAlpha(int(42 * self._hover))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(rect.adjusted(5, 5, -5, -5))
+        painter.setPen(icon_color)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        icon_rect = rect.adjusted(12, 12, -12, -12)
+        if self.icon == "discussion":
+            painter.setPen(QPen(icon_color, 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawRoundedRect(icon_rect.adjusted(0, 1, 0, -3), 5, 5)
+            painter.drawLine(
+                QPointF(icon_rect.left() + 5, icon_rect.bottom() - 2),
+                QPointF(icon_rect.left() + 8, icon_rect.bottom() + 3),
+            )
+            for ratio in (0.30, 0.50, 0.70):
+                painter.setBrush(icon_color)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(QPointF(icon_rect.left() + icon_rect.width() * ratio, icon_rect.center().y()), 1.35, 1.35)
+        elif self.icon == "command":
+            painter.setPen(QPen(icon_color, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            points = [
+                QPointF(icon_rect.center().x() + 1, icon_rect.top()),
+                QPointF(icon_rect.left() + 5, icon_rect.center().y() + 1),
+                QPointF(icon_rect.center().x() - 1, icon_rect.center().y() + 1),
+                QPointF(icon_rect.center().x() - 2, icon_rect.bottom()),
+                QPointF(icon_rect.right() - 5, icon_rect.center().y() - 1),
+                QPointF(icon_rect.center().x() + 1, icon_rect.center().y() - 1),
+            ]
+            painter.drawPolyline(QPolygonF(points))
+        elif self.icon in {"mic", "recording"}:
+            if self.icon == "recording":
+                painter.setBrush(icon_color)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(icon_rect.center(), 5.0, 5.0)
+                return
+            mic = QRectF(icon_rect.center().x() - 3.6, icon_rect.top(), 7.2, icon_rect.height() * 0.60)
+            painter.setPen(QPen(icon_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawRoundedRect(mic, 3.6, 3.6)
+            painter.drawArc(
+                QRectF(icon_rect.center().x() - 7.4, icon_rect.top() + 3, 14.8, icon_rect.height() * 0.68),
+                200 * 16,
+                140 * 16,
+            )
+            painter.drawLine(
+                QPointF(icon_rect.center().x(), icon_rect.bottom() - 5),
+                QPointF(icon_rect.center().x(), icon_rect.bottom()),
+            )
+            painter.drawLine(
+                QPointF(icon_rect.center().x() - 4, icon_rect.bottom()),
+                QPointF(icon_rect.center().x() + 4, icon_rect.bottom()),
+            )
+        elif self.icon == "touch":
+            painter.setPen(QPen(icon_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            pointer = QPolygonF([
+                QPointF(icon_rect.left() + 2, icon_rect.top()),
+                QPointF(icon_rect.left() + 2, icon_rect.bottom() - 2),
+                QPointF(icon_rect.left() + 6, icon_rect.bottom() - 7),
+                QPointF(icon_rect.left() + 10, icon_rect.bottom()),
+                QPointF(icon_rect.right() - 1, icon_rect.bottom() - 3),
+                QPointF(icon_rect.left() + 8, icon_rect.center().y() + 1),
+            ])
+            painter.drawPolyline(pointer)
+        elif self.icon == "keyboard":
+            painter.setPen(QPen(icon_color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawRoundedRect(icon_rect.adjusted(0, 2, 0, -2), 3, 3)
+            for row in range(2):
+                for col in range(4):
+                    painter.drawPoint(
+                        QPointF(icon_rect.left() + 4 + col * 4.2, icon_rect.top() + 7 + row * 4.2)
+                    )
+            painter.drawLine(
+                QPointF(icon_rect.left() + 5, icon_rect.bottom() - 5),
+                QPointF(icon_rect.right() - 5, icon_rect.bottom() - 5),
+            )
+        else:
+            painter.setPen(QPen(icon_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawEllipse(icon_rect)
+            painter.drawLine(icon_rect.center(), QPointF(icon_rect.center().x(), icon_rect.top() + 5))
+            painter.drawLine(icon_rect.center(), QPointF(icon_rect.right() - 5, icon_rect.center().y() + 3))
+
+
+class CommandAtmosphereWidget(QWidget):
+    """Noyau LED animé affiché lorsque l'agent est prêt à exécuter une commande."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.phase = 0.0
+        self.setMinimumSize(320, 300)
+        self.setMaximumSize(520, 460)
+        self.timer = QTimer(self)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(safe_timer_call(self, self._advance))
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+    def _advance(self):
+        self.phase = (self.phase + 0.007) % 1.0
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        center = QPointF(self.width() / 2, self.height() * 0.43)
+        radius = min(self.width(), self.height()) * 0.22
+
+        for ring_index, scale in enumerate((1.72, 1.34, 1.0)):
+            ring = QColor(COLORS["cyan"] if ring_index % 2 == 0 else COLORS["green"])
+            ring.setAlpha(38 + ring_index * 20)
+            painter.setPen(QPen(ring, 1.2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(center, radius * scale, radius * scale)
+
+        for index in range(18):
+            angle = (index / 18) * math.tau + self.phase * math.tau * (1.0 if index % 2 else -0.55)
+            orbit = radius * (1.36 if index % 2 else 1.72)
+            point = QPointF(center.x() + math.cos(angle) * orbit, center.y() + math.sin(angle) * orbit)
+            led = QColor(COLORS["green"] if index % 3 else COLORS["cyan"])
+            led.setAlpha(145 + int(95 * (math.sin(angle * 2 + self.phase * math.tau) + 1) / 2))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(led)
+            painter.drawEllipse(point, 3.2 if index % 2 else 2.2, 3.2 if index % 2 else 2.2)
+
+        core = QRadialGradient(center, radius * 0.92)
+        core.setColorAt(0.0, QColor("#E7FBFF"))
+        core.setColorAt(0.20, QColor(COLORS["cyan"]))
+        core.setColorAt(0.58, QColor(COLORS["accent"]))
+        core.setColorAt(1.0, QColor(COLORS["background"]))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(core)
+        painter.drawEllipse(center, radius * 0.88, radius * 0.88)
+
+        painter.setPen(QColor(COLORS["text"]))
+        label_font = QFont("Outfit")
+        label_font.setWeight(QFont.Weight.Black)
+        label_font.setPixelSize(18)
+        painter.setFont(label_font)
+        painter.drawText(QRectF(0, center.y() + radius * 2.0, self.width(), 30), Qt.AlignmentFlag.AlignCenter, "COMMAND CENTER")
+        painter.setPen(QColor(COLORS["muted"]))
+        caption_font = QFont("Outfit")
+        caption_font.setPixelSize(13)
+        painter.setFont(caption_font)
+        painter.drawText(QRectF(0, center.y() + radius * 2.0 + 30, self.width(), 25), Qt.AlignmentFlag.AlignCenter, "Prêt à transformer une intention en action")
+
+
 class AnimatedTrashButton(QPushButton):
     def __init__(self, parent=None):
         super().__init__("", parent)
@@ -1173,6 +1567,7 @@ class HistoryConversationRow(QWidget):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setMinimumHeight(42)
+        self._selected = False
         self.setStyleSheet("background: transparent; border: none;")
 
         layout = QHBoxLayout(self)
@@ -1183,10 +1578,7 @@ class HistoryConversationRow(QWidget):
         self.label.setObjectName("historyItemLabel")
         self.label.setToolTip(tooltip)
         self.label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.label.setStyleSheet(
-            f"color: {COLORS['muted']}; background: transparent; "
-            "border: none; font-size: 13px; font-weight: 600;"
-        )
+        self.set_selected(False)
 
         self.trash = AnimatedTrashButton()
         self.trash.setFixedSize(28, 28)
@@ -1196,7 +1588,9 @@ class HistoryConversationRow(QWidget):
         self.trash_opacity = QGraphicsOpacityEffect(self.trash)
         self.trash_opacity.setOpacity(0.0)
         self.trash.setGraphicsEffect(self.trash_opacity)
-        self.trash.setEnabled(False)
+        # Le bouton doit rester actif lorsque le pointeur quitte la ligne pour
+        # venir dessus ; seule sa visibilité est animée.
+        self.trash.setEnabled(True)
         self.trash_animation = QPropertyAnimation(self.trash_opacity, b"opacity", self)
         self.trash_animation.setDuration(180)
         self.trash_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -1211,14 +1605,101 @@ class HistoryConversationRow(QWidget):
         self.trash_animation.start()
 
     def enterEvent(self, event):
-        self.trash.setEnabled(True)
         self._animate_trash(1.0)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._animate_trash(0.0)
-        self.trash.setEnabled(False)
         super().leaveEvent(event)
+
+    def set_selected(self, selected):
+        """Distingue l'échange actif sans assombrir les autres lignes."""
+        self._selected = bool(selected)
+        inactive = "#BFC9D6" if COLORS["background"].lower() != "#ffffff" else "#6B7280"
+        color = COLORS["text"] if self._selected else inactive
+        weight = 750 if self._selected else 600
+        self.label.setStyleSheet(
+            f"color: {color}; background: transparent; border: none; "
+            f"font-size: 13px; font-weight: {weight};"
+        )
+        if self._selected:
+            self.setStyleSheet(
+                f"background-color: {COLORS['surface_hover']}; "
+                f"border-left: 2px solid {COLORS['accent']}; border-radius: 9px;"
+            )
+        else:
+            self.setStyleSheet("background: transparent; border: none;")
+
+
+def show_success_toast(parent, message, title_text="Action effectuée"):
+    """Confirmation visuelle courte après une action réussie."""
+    toast = QFrame(parent)
+    toast.setFixedSize(350, 70)
+    toast.setStyleSheet(f"""
+        QFrame {{
+            background-color: {COLORS['surface_soft']};
+            border: 1px solid {COLORS['success']};
+            border-radius: 18px;
+        }}
+        QLabel#toastIcon {{
+            color: white;
+            background-color: {COLORS['success']};
+            border: none;
+            border-radius: 16px;
+            font-size: 17px;
+            font-weight: 850;
+        }}
+        QLabel#toastTitle {{
+            color: {COLORS['text']};
+            background: transparent;
+            border: none;
+            font-size: 13px;
+            font-weight: 800;
+        }}
+        QLabel#toastCopy {{
+            color: {COLORS['muted']};
+            background: transparent;
+            border: none;
+            font-size: 12px;
+        }}
+    """)
+    layout = QHBoxLayout(toast)
+    layout.setContentsMargins(14, 11, 16, 11)
+    layout.setSpacing(10)
+    icon = QLabel("✓")
+    icon.setObjectName("toastIcon")
+    icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    icon.setFixedSize(32, 32)
+    copy = QVBoxLayout()
+    copy.setSpacing(1)
+    title = QLabel(title_text)
+    title.setObjectName("toastTitle")
+    detail = QLabel(message)
+    detail.setObjectName("toastCopy")
+    copy.addWidget(title)
+    copy.addWidget(detail)
+    layout.addWidget(icon)
+    layout.addLayout(copy, 1)
+
+    toast.move(max(18, parent.width() - toast.width() - 28), 24)
+    opacity = QGraphicsOpacityEffect(toast)
+    opacity.setOpacity(0.0)
+    toast.setGraphicsEffect(opacity)
+    enter = QPropertyAnimation(opacity, b"opacity", toast)
+    enter.setDuration(180)
+    enter.setStartValue(0.0)
+    enter.setEndValue(1.0)
+    enter.setEasingCurve(QEasingCurve.Type.OutCubic)
+    leave = QPropertyAnimation(opacity, b"opacity", toast)
+    leave.setDuration(220)
+    leave.setStartValue(1.0)
+    leave.setEndValue(0.0)
+    leave.setEasingCurve(QEasingCurve.Type.InCubic)
+    leave.finished.connect(toast.deleteLater)
+    toast.show()
+    toast.raise_()
+    enter.start()
+    QTimer.singleShot(2200, leave.start)
 
 
 class ThemedDeleteDialog(QDialog):
@@ -1228,19 +1709,25 @@ class ThemedDeleteDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Confirmer la suppression")
         self.setModal(True)
-        self.setFixedWidth(430)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedWidth(448)
         self.setObjectName("deleteDialog")
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(26, 24, 26, 22)
-        layout.setSpacing(14)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        card = QFrame()
+        self.card = card
+        card.setObjectName("deleteDialogCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(16)
+        outer.addWidget(card)
 
-        icon = QLabel("⌫")
-        icon.setObjectName("deleteDialogIcon")
-        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setFixedSize(46, 46)
-
-        title = QLabel("Vider tout l’historique ?" if clear_all else "Supprimer cette conversation ?")
+        title = QLabel(
+            "Voulez-vous vraiment vider l’historique ?"
+            if clear_all else "Voulez-vous vraiment supprimer cette conversation ?"
+        )
         title.setObjectName("deleteDialogTitle")
 
         description = QLabel(
@@ -1252,12 +1739,16 @@ class ThemedDeleteDialog(QDialog):
         description.setWordWrap(True)
 
         header = QHBoxLayout()
-        header.setSpacing(14)
-        header.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
+        header.setSpacing(13)
+        icon = QLabel("×")
+        icon.setObjectName("deleteDialogIcon")
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setFixedSize(44, 44)
         copy = QVBoxLayout()
         copy.setSpacing(5)
         copy.addWidget(title)
         copy.addWidget(description)
+        header.addWidget(icon)
         header.addLayout(copy, 1)
         layout.addLayout(header)
 
@@ -1275,17 +1766,20 @@ class ThemedDeleteDialog(QDialog):
 
         self.setStyleSheet(f"""
             QDialog#deleteDialog {{
-                background-color: {COLORS['surface']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 22px;
+                background: transparent;
             }}
-            QLabel#deleteDialogIcon {{
-                color: {COLORS['danger']};
+            QFrame#deleteDialogCard {{
                 background-color: {COLORS['surface_soft']};
                 border: 1px solid {COLORS['border']};
-                border-radius: 14px;
-                font-size: 23px;
-                font-weight: 800;
+                border-radius: 20px;
+            }}
+            QLabel#deleteDialogIcon {{
+                color: white;
+                background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                    stop: 0 {COLORS['danger']}, stop: 1 #E11D48);
+                border-radius: 22px;
+                font-size: 28px;
+                font-weight: 400;
             }}
             QLabel#deleteDialogTitle {{
                 color: {COLORS['text']};
@@ -1300,17 +1794,89 @@ class ThemedDeleteDialog(QDialog):
             }}
             QPushButton#deleteConfirmButton {{
                 color: white;
-                background-color: {COLORS['danger']};
+                background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0,
+                    stop: 0 {COLORS['danger']}, stop: 1 #E11D48);
                 border: none;
-                border-radius: 13px;
+                border-radius: 14px;
                 padding: 11px 18px;
                 font-size: 13px;
-                font-weight: 700;
+                font-weight: 750;
             }}
             QPushButton#deleteConfirmButton:hover {{
-                border: 1px solid {COLORS['text']};
+                border: 1px solid #FDA4AF;
             }}
         """)
+
+        self._card_opacity = QGraphicsOpacityEffect(card)
+        self._card_opacity.setOpacity(0.0)
+        card.setGraphicsEffect(self._card_opacity)
+        self._card_entrance = QPropertyAnimation(self._card_opacity, b"opacity", self)
+        self._card_entrance.setDuration(200)
+        self._card_entrance.setStartValue(0.0)
+        self._card_entrance.setEndValue(1.0)
+        self._card_entrance.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._card_entrance.start()
+
+
+class CelebrationBubblesWidget(QWidget):
+    """Étincelles colorées, légères et animées derrière le robot d'accueil."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.clock = QElapsedTimer()
+        self.timer = QTimer(self)
+        self.timer.setInterval(32)
+        self.timer.timeout.connect(self.update)
+        self.bubbles = (
+            (0.14, 0.22, 4, QColor("#38BDF8"), 0.75, 0.2),
+            (0.80, 0.18, 3, QColor("#F4C542"), 0.95, 1.7),
+            (0.10, 0.64, 3, QColor("#22C55E"), 0.62, 3.0),
+            (0.86, 0.68, 5, QColor("#0EA5E9"), 0.55, 4.5),
+            (0.27, 0.84, 3, QColor("#F4C542"), 1.05, 5.4),
+            (0.71, 0.88, 4, QColor("#22C55E"), 0.80, 2.7),
+            (0.22, 0.43, 3, QColor("#38BDF8"), 1.15, 4.0),
+        )
+
+    def start(self):
+        self.clock.start()
+        self.timer.start()
+        self.show()
+
+    def stop(self):
+        self.timer.stop()
+        self.hide()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        seconds = (self.clock.elapsed() / 1000) if self.clock.isValid() else 0.0
+        for relative_x, relative_y, radius, color, speed, offset in self.bubbles:
+            wave = math.sin(seconds * speed * 2.1 + offset)
+            flash = (math.sin(seconds * speed * 3.4 + offset) + 1) / 2
+            center = QPointF(
+                relative_x * self.width() + wave * 12,
+                relative_y * self.height() - math.cos(seconds * speed + offset) * 10,
+            )
+            size = radius * (0.78 + flash * 0.36)
+            glow = QColor(color)
+            glow.setAlpha(int(20 + flash * 28))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(center, size * 3.2, size * 3.2)
+            bright = QColor(color)
+            bright.setAlpha(int(130 + flash * 110))
+            painter.setPen(QPen(bright, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(center - QPointF(size * 1.8, 0), center + QPointF(size * 1.8, 0))
+            painter.drawLine(center - QPointF(0, size * 1.8), center + QPointF(0, size * 1.8))
+            painter.setBrush(QColor(255, 255, 255, int(175 + flash * 70)))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(center, max(1.5, size * 0.55), max(1.5, size * 0.55))
+
 
 class LottieWidget(QWidget):
     """Petit lecteur Lottie natif : JSON -> SVG -> peinture Qt."""
@@ -1535,11 +2101,16 @@ class UiSounds:
 
     def _play_file(self, filename):
         path = ASSET_DIR / filename
-        if not path.exists() or sys.platform != "darwin":
+        if not path.exists():
             return None
         try:
+            if sys.platform.startswith("win"):
+                import winsound
+                winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                return None
+            command = ["afplay", str(path)] if sys.platform == "darwin" else ["paplay", str(path)]
             return subprocess.Popen(
-                ["afplay", str(path)],
+                command,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
@@ -1604,6 +2175,8 @@ class FlyingLettersTitle(QWidget):
         self.update()
 
     def _tick(self):
+        if self.clock.isValid() and self.clock.elapsed() >= 650:
+            self.timer.stop()
         self.update()
 
     @staticmethod
@@ -1656,7 +2229,7 @@ class FlyingLettersTitle(QWidget):
         total_height = line_height * len(self.lines)
         first_baseline = (self.height() - total_height) / 2 + metrics.ascent()
         elapsed = self.clock.elapsed() if self.clock.isValid() else 9999
-        shine_phase = (elapsed % 6500) / 6500
+        progress = self._ease_out_cubic(elapsed / 520)
 
         for line_index, line in enumerate(self.lines):
             rendered_width = metrics.horizontalAdvance(line)
@@ -1665,24 +2238,19 @@ class FlyingLettersTitle(QWidget):
             else:
                 x = max(0.0, (available_width - rendered_width) / 2)
             baseline = first_baseline + line_index * line_height
-            progress = self._ease_out_cubic((elapsed - line_index * 160) / 920)
-            y_offset = 30 * (1 - progress)
-            scale = 0.96 + 0.04 * progress
+            y_offset = 12 * (1 - progress)
             line_center = QPointF(x + rendered_width / 2, baseline - metrics.ascent() / 2)
 
             painter.save()
             painter.setOpacity(progress)
             painter.translate(line_center.x(), line_center.y() + y_offset)
-            painter.scale(scale, scale)
             painter.translate(-rendered_width / 2, metrics.ascent() / 2)
-
-            cursor_x = 0.0
-            character_count = max(1, len(line) - 1)
-            for character_index, character in enumerate(line):
-                color_progress = character_index / character_count
-                painter.setPen(self._gradient_color(color_progress + shine_phase * 0.18))
-                painter.drawText(QPointF(cursor_x, 0), character)
-                cursor_x += metrics.horizontalAdvance(character)
+            gradient = QLinearGradient(0, 0, rendered_width, 0)
+            gradient.setColorAt(0.0, self._gradient_color(0.05))
+            gradient.setColorAt(0.55, self._gradient_color(0.48))
+            gradient.setColorAt(1.0, self._gradient_color(0.90))
+            painter.setPen(QPen(QBrush(gradient), 1))
+            painter.drawText(QPointF(0, 0), line)
             painter.restore()
 
         painter.setOpacity(1.0)
@@ -1961,7 +2529,10 @@ class AuthHero(QFrame):
         super().__init__()
         self.setObjectName("authHero")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setMinimumWidth(470)
+        # Le visuel doit pouvoir se contracter sur une petite fenêtre au lieu
+        # de forcer une grande zone vide ou de repousser le formulaire.
+        self.setMinimumWidth(300)
+        self.setMinimumHeight(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         layout = QVBoxLayout(self)
@@ -1974,32 +2545,29 @@ class AuthHero(QFrame):
         eyebrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         title = ModernAuthTitle(
-            "Une nouvelle façon\nd'interagir."
+            "L'IA qui passe\nà l'action."
             if is_register
-            else "Retrouvez votre\nassistant IA."
+            else "Ravi de vous\nrevoir."
         )
         self.title = title
 
         copy = QLabel(
             (
-                "Créez votre compte et découvrez une nouvelle façon d'interagir avec votre ordinateur."
+                "Un agent qui exécute vos commandes, pas seulement qui en parle."
             )
             if is_register
             else (
-                "Connectez-vous pour retrouver votre assistant IA."
+                "Votre agent reste prêt à agir, à tout moment."
             )
         )
         copy.setObjectName("heroCopy")
-        copy.setText(
-            f'<div style="line-height:130%;">{copy.text().replace(chr(10), "<br>")}</div>'
-        )
-        copy.setTextFormat(Qt.TextFormat.RichText)
+        copy.setTextFormat(Qt.TextFormat.PlainText)
         copy.setWordWrap(True)
         copy.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         robot = LottieWidget("robot.json")
-        robot.setMinimumSize(680, 600)
-        robot.setMaximumSize(980, 820)
+       
+        robot.setMinimumSize(300, 340)
         robot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.robot = robot
 
@@ -2016,7 +2584,6 @@ class AuthHero(QFrame):
         layout.addWidget(robot, 10, Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(copy)
         layout.addWidget(status)
-
 
 def make_logo(icon_size=26, text_size=20):
     container = QWidget()
@@ -2042,6 +2609,47 @@ def make_lottie_icon(filename, size=18):
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     QSvgRenderer(output.getvalue()).render(painter, QRectF(0, 0, size, size))
+    painter.end()
+    return QIcon(pixmap)
+
+
+GOOGLE_G_SVG = """
+<svg width="18" height="18" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">
+<path fill="#FFC107" d="M43.611,20.083H42V20H24v8h11.303c-1.649,4.657-6.08,8-11.303,8c-6.627,0-12-5.373-12-12
+c0-6.627,5.373-12,12-12c3.059,0,5.842,1.154,7.961,3.039l5.657-5.657C34.046,6.053,29.268,4,24,4C12.955,4,4,12.955,4,24
+c0,11.045,8.955,20,20,20c11.045,0,20-8.955,20-20C44,22.659,43.862,21.35,43.611,20.083z"/>
+<path fill="#FF3D00" d="M6.306,14.691l6.571,4.819C14.655,15.108,18.961,12,24,12c3.059,0,5.842,1.154,7.961,3.039
+l5.657-5.657C34.046,6.053,29.268,4,24,4C16.318,4,9.656,8.337,6.306,14.691z"/>
+<path fill="#4CAF50" d="M24,44c5.166,0,9.86-1.977,13.409-5.192l-6.19-5.238C29.211,35.091,26.715,36,24,36
+c-5.202,0-9.619-3.317-11.283-7.946l-6.522,5.025C9.505,39.556,16.227,44,24,44z"/>
+<path fill="#1976D2" d="M43.611,20.083H42V20H24v8h11.303c-0.792,2.237-2.231,4.166-4.087,5.571
+c0.001-0.001,0.002-0.001,0.003-0.002l6.19,5.238C36.971,39.205,44,34,44,24C44,22.659,43.862,21.35,43.611,20.083z"/>
+</svg>
+"""
+
+
+def make_google_icon(size=18):
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    QSvgRenderer(GOOGLE_G_SVG.encode("utf-8")).render(painter, QRectF(0, 0, size, size))
+    painter.end()
+    return QIcon(pixmap)
+
+LOCK_SVG = """
+<svg width="14" height="14" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+<path d="M6 10V8a6 6 0 1 1 12 0v2h1a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h1zm2 0h8V8a4 4 0 1 0-8 0v2z" fill="#38BDF8"/>
+</svg>
+"""
+
+
+def make_lock_icon(size=14):
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    QSvgRenderer(LOCK_SVG.encode("utf-8")).render(painter, QRectF(0, 0, size, size))
     painter.end()
     return QIcon(pixmap)
 
@@ -2494,8 +3102,42 @@ class ConversationView(QWidget):
         self.scroll.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
         self.apply_theme(COLORS)
 
+        self.welcome_label = QLabel(self.scroll.viewport())
+        self.welcome_label.setObjectName("conversationWelcome")
+        self.welcome_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.welcome_label.setWordWrap(True)
+        self.welcome_label.setVisible(False)
+        self.welcome_label.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.welcome_label.setAutoFillBackground(False)
+        self.welcome_label.setStyleSheet(
+            f"color: {COLORS['cyan']}; font-size: 32px; font-weight: 850; background: transparent;"
+        )
+        self.welcome_glow = QGraphicsDropShadowEffect(self.welcome_label)
+        self.welcome_glow.setBlurRadius(28)
+        self.welcome_glow.setOffset(0, 0)
+        glow_color = QColor(COLORS["accent"])
+        glow_color.setAlpha(160)
+        self.welcome_glow.setColor(glow_color)
+        self.welcome_label.setGraphicsEffect(self.welcome_glow)
+
         layout.addWidget(self.scroll)
         self.setLayout(layout)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "welcome_label"):
+            self.welcome_label.setGeometry(self.scroll.viewport().rect().adjusted(32, 0, -32, 0))
+
+    def set_welcome(self, text):
+        self.welcome_label.setText(text)
+        self.welcome_label.setGeometry(self.scroll.viewport().rect().adjusted(32, 0, -32, 0))
+        self.welcome_label.setVisible(bool(text))
+        if text:
+            self.welcome_label.raise_()
+
+    def hide_welcome(self):
+        if self.welcome_label.isVisible():
+            self.welcome_label.hide()
 
     def apply_theme(self, colors):
         self.background_color = colors[self.theme_key]
@@ -2509,16 +3151,80 @@ class ConversationView(QWidget):
             f"QScrollArea#conversationScroll {{ border: none; background-color: {self.background_color}; }}"
             f"QWidget#conversationViewport {{ background-color: {self.background_color}; }}"
         )
+        if hasattr(self, "welcome_label"):
+            self.welcome_label.setStyleSheet(
+                f"color: {colors['cyan']}; font-size: 32px; font-weight: 850; background: transparent;"
+            )
+            self.welcome_glow.setColor(QColor(colors["accent"]))
 
-    def add_bubble(self, text, is_user, is_typing=False):
+    def add_bubble(self, text, is_user, is_typing=False, animate_text=False):
+        self.hide_welcome()
         row = QHBoxLayout()
-        bubble = MessageBubble(text, is_user=is_user, is_typing=is_typing)
+        bubble = MessageBubble(text, is_user=is_user, is_typing=is_typing, animate_text=animate_text)
         if is_user:
             row.addStretch()
             row.addWidget(bubble)
         else:
             row.addWidget(bubble)
             row.addStretch()
+        row_widget = QWidget()
+        row_widget.setLayout(row)
+        self.messages_container.addWidget(row_widget)
+        self.keep_latest_visible()
+        return row_widget
+
+    def add_music_mood_choices(self, choices, on_choice):
+        """Ajoute des choix d'ambiance directement dans le fil de discussion."""
+        card = QFrame()
+        card.setObjectName("musicMoodChoices")
+        card.setStyleSheet(f"""
+            QFrame#musicMoodChoices {{
+                background: {COLORS['surface_soft']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 14px;
+            }}
+            QPushButton {{
+                color: {COLORS['text']};
+                background: {COLORS['surface']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 11px;
+                padding: 7px 10px;
+                font-size: 12px;
+                font-weight: 650;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['surface_hover']};
+                border-color: {COLORS['accent']};
+            }}
+            QPushButton:disabled {{ color: {COLORS['muted']}; }}
+        """)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(12, 10, 12, 12)
+        card_layout.setSpacing(8)
+        title = QLabel("Choisis une ambiance")
+        title.setStyleSheet(f"color: {COLORS['muted']}; font-size: 12px; font-weight: 700;")
+        card_layout.addWidget(title)
+
+        buttons = []
+        choices_layout = QGridLayout()
+        choices_layout.setSpacing(7)
+        for index, (label, query) in enumerate(choices):
+            button = QPushButton(label)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            buttons.append(button)
+
+            def select_mood(_checked=False, selected_query=query):
+                for choice_button in buttons:
+                    choice_button.setEnabled(False)
+                on_choice(selected_query)
+
+            button.clicked.connect(select_mood)
+            choices_layout.addWidget(button, index // 2, index % 2)
+        card_layout.addLayout(choices_layout)
+
+        row = QHBoxLayout()
+        row.addWidget(card)
+        row.addStretch()
         row_widget = QWidget()
         row_widget.setLayout(row)
         self.messages_container.addWidget(row_widget)
@@ -2573,7 +3279,7 @@ class ConversationView(QWidget):
 
 
 class MessageBubble(QFrame):
-    def __init__(self, text, is_user=False, is_typing=False):
+    def __init__(self, text, is_user=False, is_typing=False, animate_text=False):
         super().__init__()
         self.is_user = is_user
         self.is_typing = is_typing
@@ -2583,8 +3289,10 @@ class MessageBubble(QFrame):
         else:
             self.setObjectName("bubbleUser" if is_user else "bubbleAgent")
         layout = QVBoxLayout()
-        layout.setContentsMargins(14, 10, 14, 10)
-        label = QLabel(text)
+        # Des messages ouverts et larges : pas de cartes ni de rectangles
+        # autour du texte, seulement un repère discret sur le côté.
+        layout.setContentsMargins(14, 8, 14, 6)
+        label = QLabel("")
         if is_typing:
             label.setObjectName("bubbleTypingText")
         else:
@@ -2595,6 +3303,17 @@ class MessageBubble(QFrame):
         )
         label.setCursor(Qt.CursorShape.IBeamCursor)
         layout.addWidget(label)
+        self.message_label = label
+        self._reveal_timer = None
+        if animate_text and not is_typing:
+            self._reveal_text = text
+            self._reveal_index = 0
+            self._reveal_timer = QTimer(self)
+            self._reveal_timer.setInterval(22)
+            self._reveal_timer.timeout.connect(self._reveal_next_character)
+            self._reveal_timer.start()
+        else:
+            label.setText(text)
         self.meta_label = None
         if not is_typing:
             self.meta_label = QLabel(self.sent_time)
@@ -2607,7 +3326,15 @@ class MessageBubble(QFrame):
             )
             layout.addWidget(self.meta_label)
         self.setLayout(layout)
-        self.setMaximumWidth(320)
+        # Une largeur généreuse réduit la hauteur des réponses longues. Qt
+        # réduit toujours le message automatiquement dans le panneau flottant.
+        self.setMaximumWidth(780)
+
+    def _reveal_next_character(self):
+        self._reveal_index += 1
+        self.message_label.setText(self._reveal_text[:self._reveal_index])
+        if self._reveal_index >= len(self._reveal_text):
+            self._reveal_timer.stop()
 
     def set_seen(self, seen=True):
         if self.is_user and self.meta_label is not None:
@@ -2657,7 +3384,7 @@ class AnimatedPanel(QFrame):
         painter.drawRoundedRect(rect, 22, 22)
 
 
-class AccountPanel(AnimatedPanel):
+class AccountPanel(QWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("accountPanel")
@@ -2671,35 +3398,33 @@ class AccountPanel(AnimatedPanel):
         self.user_data.update(load_saved_account())
         self.edit_mode = False
 
-        layout = QGridLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setHorizontalSpacing(16)
-        layout.setVerticalSpacing(12)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(26)
+        self.entrance_widgets = []
 
         header = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title = QLabel("Compte")
+        title = QLabel("Paramètres")
         title.setObjectName("sectionTitle")
-        self.subtitle = QLabel("Profil et activité")
+        self.subtitle = QLabel("Personnalisez votre espace")
         self.subtitle.setObjectName("sectionMeta")
         title_box.addWidget(title)
         title_box.addWidget(self.subtitle)
         header.addLayout(title_box)
         header.addStretch()
-        self.edit_btn = QPushButton("Modifier")
+        self.edit_btn = QPushButton("Modifier le profil")
         self.edit_btn.setObjectName("softButton")
         self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.edit_btn.clicked.connect(self.toggle_edit)
         header.addWidget(self.edit_btn)
-        layout.addLayout(header, 0, 0, 1, 2)
+        layout.addLayout(header)
 
-        self.profile_card = QFrame()
-        self.profile_card.setObjectName("miniCard")
-        profile_layout = QGridLayout(self.profile_card)
-        profile_layout.setContentsMargins(14, 12, 14, 12)
-        profile_layout.setHorizontalSpacing(10)
-        profile_layout.setVerticalSpacing(9)
+        profile_section = QWidget()
+        profile_layout = QVBoxLayout(profile_section)
+        profile_layout.setContentsMargins(0, 0, 0, 0)
+        profile_layout.setSpacing(14)
         self.prenom_input = QLineEdit()
         self.prenom_input.setPlaceholderText("Prénom")
         self.nom_input = QLineEdit()
@@ -2708,39 +3433,57 @@ class AccountPanel(AnimatedPanel):
         self.email_input.setPlaceholderText("Email")
         self.telephone_input = QLineEdit()
         self.telephone_input.setPlaceholderText("Téléphone")
-        for row, (label_text, widget) in enumerate([
+        self.field_rows = []
+        for index, (label_text, widget) in enumerate([
             ("Prénom", self.prenom_input),
             ("Nom", self.nom_input),
             ("Email", self.email_input),
             ("Téléphone", self.telephone_input),
         ]):
+            field = QFrame()
+            field.setObjectName("settingsField")
+            field_layout = QHBoxLayout(field)
+            field_layout.setContentsMargins(0, 7, 0, 2)
+            field_layout.setSpacing(22)
             label = QLabel(label_text)
             label.setObjectName("sectionMeta")
-            profile_layout.addWidget(label, row, 0)
-            profile_layout.addWidget(widget, row, 1)
-        layout.addWidget(self.profile_card, 1, 0)
+            label.setMinimumWidth(130)
+            field_layout.addWidget(label, 0)
+            field_layout.addWidget(widget, 1)
+            profile_layout.addWidget(field)
+            self.field_rows.append(field)
+        layout.addWidget(profile_section)
+        layout.addStretch(1)
 
         self.activity_card = QFrame()
-        self.activity_card.setObjectName("historyPreview")
-        activity_layout = QVBoxLayout(self.activity_card)
-        activity_layout.setContentsMargins(14, 12, 14, 12)
-        activity_layout.setSpacing(8)
-        activity_title = QLabel("Historique récent")
+        self.activity_card.setObjectName("activityRail")
+        activity_layout = QHBoxLayout(self.activity_card)
+        activity_layout.setContentsMargins(13, 4, 0, 4)
+        activity_layout.setSpacing(18)
+        activity_text = QVBoxLayout()
+        activity_text.setSpacing(2)
+        activity_title = QLabel("Actions importantes")
         activity_title.setObjectName("sectionTitle")
         self.history_count = QLabel("0 conversation")
-        self.history_count.setObjectName("sectionMeta")
-        self.last_history = QLabel("Aucune conversation pour le moment.")
+        self.history_count.setObjectName("metricValue")
+        self.last_history = QLabel("Aucune action importante pour le moment.")
         self.last_history.setObjectName("sectionMeta")
         self.last_history.setWordWrap(True)
-        activity_layout.addWidget(activity_title)
-        activity_layout.addWidget(self.history_count)
-        activity_layout.addWidget(self.last_history)
-        layout.addWidget(self.activity_card, 1, 1)
+        activity_text.addWidget(activity_title)
+        activity_text.addWidget(self.last_history)
+        activity_layout.addLayout(activity_text, 1)
+        activity_layout.addWidget(self.history_count, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.activity_card)
 
-        self.save_btn = GrowingButton("Enregistrer les changements")
-        self.save_btn.setObjectName("primary")
+        self.save_btn = QPushButton("Enregistrer")
+        self.save_btn.setObjectName("softButton")
+        self.save_btn.setFixedHeight(40)
         self.save_btn.clicked.connect(self.save_changes)
-        layout.addWidget(self.save_btn, 2, 0, 1, 2)
+        save_row = QHBoxLayout()
+        save_row.addStretch()
+        save_row.addWidget(self.save_btn)
+        layout.addLayout(save_row)
+        self.entrance_widgets = [*self.field_rows, self.activity_card, self.save_btn]
 
         self.apply_user_data()
         self.set_edit_mode(False)
@@ -2765,6 +3508,21 @@ class AccountPanel(AnimatedPanel):
         self.save_btn.setVisible(enabled)
         self.edit_btn.setText("Annuler" if enabled else "Modifier")
 
+    def play_entrance(self):
+        """Fait apparaître les réglages en séquence, sans animation lourde."""
+        self._settings_animations = []
+        for index, widget in enumerate(self.entrance_widgets):
+            effect = QGraphicsOpacityEffect(widget)
+            effect.setOpacity(0.0)
+            widget.setGraphicsEffect(effect)
+            animation = QPropertyAnimation(effect, b"opacity", self)
+            animation.setDuration(220)
+            animation.setStartValue(0.0)
+            animation.setEndValue(1.0)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._settings_animations.append((effect, animation))
+            QTimer.singleShot(index * 55, animation.start)
+
     def toggle_edit(self):
         if self.edit_mode:
             self.apply_user_data()
@@ -2782,19 +3540,222 @@ class AccountPanel(AnimatedPanel):
         save_account_data(self.user_data)
         self.subtitle.setText("Profil mis à jour")
         self.set_edit_mode(False)
+        show_success_toast(
+            self.window(), "Vos modifications ont été enregistrées.", "Modifications enregistrées"
+        )
 
     def update_history(self, historique):
         total = len(historique)
         self.history_count.setText(f"{total} conversation" + ("" if total == 1 else "s"))
         if not historique:
-            self.last_history.setText("Aucune conversation pour le moment.")
+            self.last_history.setText("Aucune action importante pour le moment.")
             return
         dernier = historique[-1]
         question = dernier.get("conversation", "")
         resultat = dernier.get("resultat", "")
         preview = question[:70] + ("..." if len(question) > 70 else "")
         answer = str(resultat)[:90] + ("..." if len(str(resultat)) > 90 else "")
-        self.last_history.setText(f"Dernier: {preview}\nRéponse: {answer}")
+        self.last_history.setText(f"Dernière conversation : {preview}\nAction / réponse : {answer}")
+
+
+
+GOOGLE_CLIENT_ID = "906330367166-f3b8jl92qgl7314pae6nlhmrgvjnb1g7.apps.googleusercontent.com"
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+
+
+class GoogleCallbackHandler(http.server.BaseHTTPRequestHandler):
+   def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+        code = params.get("code", [None])[0]
+        self.server.received_code = code
+        self.send_response(200)
+        self.send_header("Content-type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write("""
+            <html>
+            <head>
+                <meta charset="utf-8">
+                <style>
+                    body {
+                        margin: 0;
+                        height: 100vh;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        background: linear-gradient(135deg, #07182D 0%, #0B2440 100%);
+                        font-family: 'Segoe UI', Arial, sans-serif;
+                    }
+                    .card {
+                        text-align: center;
+                        padding: 40px 48px;
+                        border-radius: 22px;
+                        background: rgba(255,255,255,0.03);
+                        border: 1px solid rgba(56,189,248,0.35);
+                        box-shadow: 0 20px 60px rgba(0,0,0,0.4);
+                    }
+                    .logo {
+                        font-size: 26px;
+                        font-weight: 900;
+                        background: linear-gradient(90deg, #0EA5E9, #38BDF8, #22C55E);
+                        -webkit-background-clip: text;
+                        -webkit-text-fill-color: transparent;
+                        margin-bottom: 14px;
+                    }
+                    h2 {
+                        color: #EFF6FF;
+                        font-size: 18px;
+                        font-weight: 700;
+                        margin: 0 0 6px 0;
+                    }
+                    p {
+                        color: #94A3B8;
+                        font-size: 13px;
+                        margin: 0;
+                    }
+                    .dot {
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 50%;
+                        background: #22C55E;
+                        display: inline-block;
+                        margin-right: 8px;
+                        box-shadow: 0 0 12px #22C55E;
+                    }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <div class="logo">iArtios</div>
+                    <h2><span class="dot"></span>Vérification en cours</h2>
+                    <p>Revenez sur l'application iArtios pour voir le résultat.</p>
+                </div>
+                <script>
+                    setTimeout(function(){ window.close(); }, 1200);
+                </script>
+            </body>
+            </html>
+        """.encode("utf-8"))
+
+        def log_message(self, format, *args):
+            pass
+
+
+class GoogleAuthWorker(QThread):
+    succeeded = pyqtSignal(str, str)
+    failed = pyqtSignal(str)
+
+    def run(self):
+        try:
+            with socketserver.TCPServer(("127.0.0.1", 0), GoogleCallbackHandler) as httpd:
+                httpd.received_code = None
+                port = httpd.server_address[1]
+                redirect_uri = f"http://127.0.0.1:{port}"
+                params = {
+                    "client_id": GOOGLE_CLIENT_ID,
+                    "redirect_uri": redirect_uri,
+                    "response_type": "code",
+                    "scope": "openid email profile",
+                    "access_type": "offline",
+                    "prompt": "select_account",
+                }
+                auth_url = f"{GOOGLE_AUTH_URL}?{urllib.parse.urlencode(params)}"
+                webbrowser.open(auth_url)
+                httpd.timeout = 120
+                httpd.handle_request()
+                if httpd.received_code:
+                    self.succeeded.emit(httpd.received_code, redirect_uri)
+                else:
+                    self.failed.emit("Connexion Google annulée ou expirée.")
+        except Exception as error:
+            self.failed.emit(f"Erreur Google : {error}")
+
+class PasswordResetDialog(QDialog):
+    """Dialogue en 2 étapes : demande du code par email, puis reset."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Mot de passe oublié")
+        self.setModal(True)
+        self.setFixedWidth(380)
+
+        self.stack = QStackedWidget()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.addWidget(self.stack)
+
+        step1 = QWidget()
+        step1_layout = QVBoxLayout(step1)
+        step1_layout.setSpacing(12)
+        step1_layout.addWidget(QLabel("Entrez votre email pour recevoir un code."))
+        self.email_input = QLineEdit()
+        self.email_input.setPlaceholderText("Adresse email")
+        self.error_label_1 = QLabel("")
+        self.error_label_1.setStyleSheet(f"color: {COLORS['danger']}; font-size: 12px;")
+        send_btn = QPushButton("Envoyer le code")
+        send_btn.setObjectName("primary")
+        send_btn.clicked.connect(self.send_code)
+        step1_layout.addWidget(self.email_input)
+        step1_layout.addWidget(self.error_label_1)
+        step1_layout.addWidget(send_btn)
+        self.stack.addWidget(step1)
+
+        step2 = QWidget()
+        step2_layout = QVBoxLayout(step2)
+        step2_layout.setSpacing(12)
+        step2_layout.addWidget(QLabel("Entrez le code reçu par email et votre nouveau mot de passe."))
+        self.code_input = QLineEdit()
+        self.code_input.setPlaceholderText("Code à 6 chiffres")
+        self.new_password_input = QLineEdit()
+        self.new_password_input.setPlaceholderText("Nouveau mot de passe")
+        self.new_password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.error_label_2 = QLabel("")
+        self.error_label_2.setStyleSheet(f"color: {COLORS['danger']}; font-size: 12px;")
+        confirm_btn = QPushButton("Réinitialiser le mot de passe")
+        confirm_btn.setObjectName("primary")
+        confirm_btn.clicked.connect(self.confirm_reset)
+        step2_layout.addWidget(self.code_input)
+        step2_layout.addWidget(self.new_password_input)
+        step2_layout.addWidget(self.error_label_2)
+        step2_layout.addWidget(confirm_btn)
+        self.stack.addWidget(step2)
+
+    def send_code(self):
+        email = self.email_input.text().strip()
+        if not email:
+            self.error_label_1.setText("Merci d'entrer un email.")
+            return
+        try:
+            response = requests.post(f"{BACKEND_URL}/password/forgot", json={"email": email})
+            data = response_payload(response)
+            if response.status_code == 200:
+                self._email = email
+                self.stack.setCurrentIndex(1)
+            else:
+                self.error_label_1.setText(data.get("error", "Erreur inconnue."))
+        except requests.exceptions.ConnectionError:
+            self.error_label_1.setText("Impossible de contacter le serveur.")
+
+    def confirm_reset(self):
+        code = self.code_input.text().strip()
+        new_password = self.new_password_input.text()
+        if not code or not new_password:
+            self.error_label_2.setText("Remplis tous les champs.")
+            return
+        try:
+            response = requests.post(f"{BACKEND_URL}/password/reset", json={
+                "email": self._email,
+                "code": code,
+                "new_password": new_password,
+            })
+            data = response_payload(response)
+            if response.status_code == 200:
+                self.accept()
+            else:
+                self.error_label_2.setText(data.get("error", "Erreur inconnue."))
+        except requests.exceptions.ConnectionError:
+            self.error_label_2.setText("Impossible de contacter le serveur.")
+
 
 
 class LoginScreen(QWidget):
@@ -2826,7 +3787,7 @@ class LoginScreen(QWidget):
         outer.setSpacing(34)
         self.outer_layout = outer
         box = QVBoxLayout()
-        box.setSpacing(16)
+        box.setSpacing(10)
         box.setContentsMargins(48, 44, 48, 44)
         self.form_box = box
 
@@ -2835,10 +3796,10 @@ class LoginScreen(QWidget):
         logo_wrap.addWidget(make_logo(32, 24))
         box.addLayout(logo_wrap)
 
-        title = FlyingLettersTitle("Bon retour.", font_size=32, min_width=320)
+        title = FlyingLettersTitle("Accès à votre espace.", font_size=32, min_width=320)
         box.addWidget(title)
 
-        subtitle = QLabel("Accédez à votre espace personnel.")
+        subtitle = QLabel("Connectez-vous pour continuer.")
         subtitle.setObjectName("subtitle")
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         box.addWidget(subtitle)
@@ -2857,13 +3818,33 @@ class LoginScreen(QWidget):
         login_btn.setObjectName("primary")
         login_btn.clicked.connect(self.handle_login)
 
+        forgot_btn = QPushButton("  Mot de passe oublié ?")
+        forgot_btn.setIcon(make_lock_icon(14))
+        forgot_btn.setIconSize(QSize(14, 14))
+        forgot_btn.setObjectName("forgotPassword")
+        forgot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        forgot_btn.clicked.connect(self.show_password_recovery_hint)
+                        
+        google_btn = QPushButton("  Continuer avec Google")
+        google_btn.setIcon(make_google_icon(18))
+        google_btn.setIconSize(QSize(18, 18))
+        google_btn.setObjectName("googleButton")
+        google_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        google_btn.clicked.connect(self.show_google_login_hint)
+
         goto_register_btn = QPushButton("Pas de compte ? Inscrivez-vous")
-        goto_register_btn.setObjectName("link")
+        goto_register_btn.setObjectName("forgotPassword")
+        goto_register_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         goto_register_btn.clicked.connect(lambda: self.app_window.show_screen(1))
 
-        for w in [self.email_input, self.password_input, self.error_label,
-                  login_btn, goto_register_btn]:
-            box.addWidget(w)
+        box.addWidget(self.email_input)
+        box.addWidget(self.password_input)
+        box.addWidget(forgot_btn)
+        box.addSpacing(-6)
+        box.addWidget(self.error_label)
+        box.addWidget(login_btn)
+        box.addWidget(google_btn)
+        box.addWidget(goto_register_btn)
 
         container = QFrame()
         container.setObjectName("authCard")
@@ -2883,8 +3864,9 @@ class LoginScreen(QWidget):
         self.intro_overlay = QFrame(self)
         self.intro_overlay.setObjectName("introOverlay")
         self.intro_overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.intro_bubbles = CelebrationBubblesWidget(self.intro_overlay)
         self.intro_robot = LottieWidget("robot.json", parent=self.intro_overlay)
-        self.intro_robot.setFixedSize(560, 690)
+        self.intro_robot.setMinimumSize(220, 290)
         self.intro_started = False
         self.intro_sliding = False
         self.intro_overlay.hide()
@@ -2919,6 +3901,7 @@ class LoginScreen(QWidget):
 
         if hasattr(self, "intro_overlay") and self.intro_overlay.isVisible():
             self.intro_overlay.setGeometry(self.rect())
+            self.intro_bubbles.setGeometry(self.intro_overlay.rect())
             self._fit_intro_robot()
             if not self.intro_sliding:
                 self.intro_robot.move(
@@ -2927,7 +3910,14 @@ class LoginScreen(QWidget):
                 )
 
     def _fit_intro_robot(self):
-        self.intro_robot.setFixedSize(560, 690)
+        # Même pendant l'animation d'introduction, le robot garde ses
+        # proportions et occupe seulement l'espace réellement disponible.
+        robot_ratio = 560 / 690
+        max_width = max(220, self.width() * 0.74)
+        max_height = max(290, self.height() * 0.78)
+        robot_height = min(690, max_height, max_width / robot_ratio)
+        robot_width = robot_height * robot_ratio
+        self.intro_robot.setFixedSize(int(robot_width), int(robot_height))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2938,6 +3928,9 @@ class LoginScreen(QWidget):
     def _start_intro(self):
         self.intro_overlay.setGeometry(self.rect())
         self.intro_overlay.setGraphicsEffect(None)
+        self.intro_bubbles.setGeometry(self.intro_overlay.rect())
+        self.intro_bubbles.start()
+        self.intro_bubbles.lower()
         self._fit_intro_robot()
         self.intro_robot.move(
             (self.width() - self.intro_robot.width()) // 2,
@@ -2983,6 +3976,7 @@ class LoginScreen(QWidget):
         self.intro_sliding = False
 
     def _hide_intro_overlay(self):
+        self.intro_bubbles.stop()
         self.intro_overlay.hide()
         self.intro_overlay.setGraphicsEffect(None)
 
@@ -2994,7 +3988,7 @@ class LoginScreen(QWidget):
             return
 
         try:
-            response = requests.post(f"{BACKEND_URL}/login", json={
+            response = request_with_retry(requests.post, f"{BACKEND_URL}/login", json={
                 "email": email,
                 "password": password
             })
@@ -3011,6 +4005,40 @@ class LoginScreen(QWidget):
             self.error_label.setStyleSheet(f"color: {COLORS['danger']}; font-size: 12px;")
             self.error_label.setText("Impossible de contacter le serveur. Le backend est-il lancé ?")
 
+    def show_google_login_hint(self):
+        self.error_label.setStyleSheet(f"color: {COLORS['muted']}; font-size: 12px;")
+        self.error_label.setText("Ouverture du navigateur pour la connexion Google...")
+        self._google_worker = GoogleAuthWorker()
+        self._google_worker.succeeded.connect(self._on_google_code_received)
+        self._google_worker.failed.connect(self._on_google_failed)
+        self._google_worker.start()
+        self.app_window.raise_()
+        self.app_window.activateWindow()
+
+    def _on_google_code_received(self, code, redirect_uri):
+        try:
+            response = requests.post(f"{BACKEND_URL}/auth/google", json={"code": code, "redirect_uri": redirect_uri})
+            data = response_payload(response)
+            if response.status_code == 200:
+                self.error_label.setText("")
+                self.app_window.dashboard_screen.set_user(data.get("prenom", "Utilisateur"), data)
+                self.app_window.play_transition("bye.json", 4)
+            else:
+                self.error_label.setStyleSheet(f"color: {COLORS['danger']}; font-size: 12px;")
+                self.error_label.setText(data.get("error", "Connexion Google impossible."))
+        except requests.exceptions.ConnectionError:
+            self.error_label.setStyleSheet(f"color: {COLORS['danger']}; font-size: 12px;")
+            self.error_label.setText("Impossible de contacter le serveur.")
+
+    def _on_google_failed(self, message):
+        self.error_label.setStyleSheet(f"color: {COLORS['danger']}; font-size: 12px;")
+        self.error_label.setText(message)
+
+    def show_password_recovery_hint(self):
+        dialog = PasswordResetDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.error_label.setStyleSheet(f"color: {COLORS['success']}; font-size: 12px;")
+            self.error_label.setText("Mot de passe modifié. Connecte-toi maintenant.")
 
 class RegisterScreen(QWidget):
     def __init__(self, app_window):
@@ -3050,10 +4078,10 @@ class RegisterScreen(QWidget):
         logo_wrap.addWidget(make_logo(28, 22))
         box.addLayout(logo_wrap)
 
-        title = FlyingLettersTitle("Créer un espace.", font_size=32, min_width=320)
+        title = FlyingLettersTitle("Créez votre espace.", font_size=32, min_width=320)
         box.addWidget(title)
 
-        subtitle = QLabel("Quelques informations pour commencer.")
+        subtitle = QLabel("Quelques infos, et c'est parti.")
         subtitle.setObjectName("subtitle")
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         subtitle.setWordWrap(True)
@@ -3078,7 +4106,8 @@ class RegisterScreen(QWidget):
         register_btn.clicked.connect(self.handle_register)
 
         goto_login_btn = QPushButton("Déjà un compte ? Connectez-vous")
-        goto_login_btn.setObjectName("link")
+        goto_login_btn.setObjectName("forgotPassword")
+        goto_login_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         goto_login_btn.clicked.connect(lambda: self.app_window.show_screen(0))
 
         for w in [self.prenom_input, self.nom_input, self.email_input,
@@ -3138,7 +4167,7 @@ class RegisterScreen(QWidget):
             return
 
         try:
-            response = requests.post(f"{BACKEND_URL}/register", json={
+            response = request_with_retry(requests.post, f"{BACKEND_URL}/register", json={
                 "nom": nom,
                 "prenom": prenom,
                 "email": email,
@@ -3294,8 +4323,8 @@ class ProfileCompletionScreen(QWidget):
         self.pending_user = user or {}
         prenom = self.pending_user.get("prenom", "")
         self.subtitle.setText(
-            f"{prenom}, on prépare votre espace officiel." if prenom else "On prépare votre espace officiel."
-        )
+    f"{prenom}, finalisons votre profil." if prenom else "Finalisons votre profil."
+)
         self.birth_input.clear()
         self.birth_calendar.setSelectedDate(QDate(2000, 1, 1))
         self.birth_calendar.hide()
@@ -3405,6 +4434,90 @@ class TransitionLottieScreen(QWidget):
             after()
 
 
+class LiveDateTimeWidget(QFrame):
+    """Horloge centrale, actualisée en direct avec une transition discrète."""
+
+    WEEKDAYS = ("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche")
+    MONTHS = (
+        "janvier", "février", "mars", "avril", "mai", "juin",
+        "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("liveDateTime")
+        self.setFixedWidth(224)
+        self.setFixedHeight(40)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(11, 4, 11, 4)
+        layout.setSpacing(8)
+        self.time_label = QLabel()
+        self.time_label.setObjectName("liveTime")
+        self.time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.date_label = QLabel()
+        self.date_label.setObjectName("liveDate")
+        self.date_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.time_label)
+        layout.addWidget(self.date_label, 1)
+
+        self._effect = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(self._effect)
+        self._fade = QPropertyAnimation(self._effect, b"opacity", self)
+        self._fade.setDuration(360)
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._last_time = ""
+        self.apply_theme()
+        self.update_display(force=True)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(safe_timer_call(self, self.update_display))
+        self._timer.start()
+
+    def apply_theme(self):
+        self.setStyleSheet(f"""
+            QFrame#liveDateTime {{
+                background: {COLORS['surface_soft']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 13px;
+            }}
+            QLabel#liveTime {{
+                color: {COLORS['text']};
+                font-size: 15px;
+                font-weight: 800;
+                letter-spacing: 0.4px;
+                border: none;
+                background: transparent;
+            }}
+            QLabel#liveDate {{
+                color: {COLORS['muted']};
+                font-size: 10px;
+                font-weight: 650;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+    def update_display(self, force=False):
+        now = QDateTime.currentDateTime()
+        time_text = now.toString("HH:mm")
+        date = now.date()
+        date_text = f"{self.WEEKDAYS[date.dayOfWeek() - 1]} {date.day()} {self.MONTHS[date.month() - 1]}"
+        if not force and time_text == self._last_time:
+            return
+        self._last_time = time_text
+        self.time_label.setText(time_text)
+        self.date_label.setText(date_text)
+        if not force:
+            self._fade.stop()
+            self._fade.setStartValue(0.35)
+            self._fade.setEndValue(1.0)
+            self._fade.start()
+        else:
+            self._effect.setOpacity(1.0)
+
+
 class DashboardScreen(QWidget):
     def __init__(self, app_window):
         super().__init__()
@@ -3413,11 +4526,13 @@ class DashboardScreen(QWidget):
         self.current_user_data = {}
         self.historique = []
         self.active_historique = []
+        self._active_history_thread = None
         self._typing_pair = None
         self._worker = None
         self._workers = []
         self._active_command_id = 0
         self._timed_out_command_ids = set()
+        self._scheduled_command_timers = []
         self._touchless_worker = None
         self._touchless_active = False
         self._touchless_tracking = False
@@ -3455,7 +4570,7 @@ class DashboardScreen(QWidget):
         sidebar_header.addWidget(self.sidebar_toggle_btn)
         sidebar_layout.addLayout(sidebar_header)
 
-        self.new_chat_btn = QPushButton("＋  Nouvelle conversation")
+        self.new_chat_btn = QPushButton("Nouvelle conversation")
         self.new_chat_btn.setObjectName("navPill")
         self.new_chat_btn.setToolTip("Nouvelle conversation")
         self.new_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3489,11 +4604,12 @@ class DashboardScreen(QWidget):
 
         self.historique_list = QListWidget()
         self.historique_list.itemClicked.connect(self.show_history_item)
+        self.historique_list.currentItemChanged.connect(self.update_history_selection)
         self.historique_list.setMinimumHeight(260)
         sidebar_body_layout.addWidget(self.historique_list, 1)
         sidebar_body_layout.addStretch()
 
-        self.settings_nav = QPushButton("⚙  Paramètres")
+        self.settings_nav = QPushButton("Paramètres")
         self.settings_nav.setObjectName("navPill")
         self.settings_nav.setToolTip("Paramètres")
         self.settings_nav.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3503,7 +4619,7 @@ class DashboardScreen(QWidget):
         sidebar_layout.addWidget(self.sidebar_scroll, 1)
         sidebar_layout.addWidget(self.settings_nav)
 
-        self.logout_btn = QPushButton("⇥  Se déconnecter")
+        self.logout_btn = QPushButton("Se déconnecter")
         self.logout_btn.setObjectName("link")
         self.logout_btn.setToolTip("Se déconnecter")
         self.logout_btn.clicked.connect(self.app_window.logout)
@@ -3515,35 +4631,27 @@ class DashboardScreen(QWidget):
         content_layout.setContentsMargins(34, 28, 34, 26)
         content_layout.setSpacing(12)
 
-        self.welcome_label = FlyingLettersTitle(
-            "iArtios",
-            font_size=34,
-            min_width=560
-        )
-        self.mini_mode_btn = QPushButton("Mode mini")
-        self.mini_mode_btn.setObjectName("softButton")
-        self.mini_mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.mini_mode_btn.clicked.connect(self.enter_mini_mode)
         self.dashboard_theme_btn = make_theme_button(self.app_window)
 
-        self.discussion_mode_btn = AnimatedModeButton("✦  Discussion")
+        self.discussion_mode_btn = ModeIconButton("discussion", "Mode Discussion", COLORS["accent"])
         self.discussion_mode_btn.clicked.connect(lambda: self.set_interaction_mode("discussion", announce=False))
 
-        self.command_mode_btn = AnimatedModeButton("⚡  Commande", command=True)
+        self.command_mode_btn = ModeIconButton("command", "Mode Commande", COLORS["cyan"])
         self.command_mode_btn.clicked.connect(lambda: self.set_interaction_mode("commande", announce=False))
+
+        self.schedule_mode_btn = ModeIconButton("schedule", "Programmer une commande", COLORS["green"], checkable=False)
+        self.schedule_mode_btn.clicked.connect(self.open_schedule_dialog)
 
         self.mode_switch = QFrame()
         self.mode_switch.setObjectName("modeSwitch")
         mode_buttons = QHBoxLayout(self.mode_switch)
         mode_buttons.setContentsMargins(5, 5, 5, 5)
-        mode_buttons.setSpacing(5)
+        mode_buttons.setSpacing(7)
         mode_buttons.addWidget(self.discussion_mode_btn)
         mode_buttons.addWidget(self.command_mode_btn)
+        mode_buttons.addWidget(self.schedule_mode_btn)
 
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.addWidget(self.mode_switch, 0)
-        mode_row.addStretch()
+        self.live_date_time = LiveDateTimeWidget()
 
         # Zone de conversation : c'est la MEME conversation que celle affichee
         # dans le panneau flottant, donc rien n'est perdu quand on revient ici.
@@ -3555,11 +4663,9 @@ class DashboardScreen(QWidget):
         command_landing_layout = QVBoxLayout(self.command_landing)
         command_landing_layout.setContentsMargins(0, 0, 0, 0)
         command_landing_layout.addStretch()
-        self.command_skateboard = LottieWidget("Skateboard.json", size=310, loop=True)
-        self.command_skateboard.setMinimumSize(260, 260)
-        self.command_skateboard.setMaximumSize(380, 380)
+        self.command_atmosphere = CommandAtmosphereWidget()
         command_landing_layout.addWidget(
-            self.command_skateboard,
+            self.command_atmosphere,
             0,
             Qt.AlignmentFlag.AlignCenter,
         )
@@ -3569,7 +4675,6 @@ class DashboardScreen(QWidget):
         self.conversation_stack.addWidget(self.conversation_view)
         self.conversation_stack.addWidget(self.command_landing)
         self.account_panel = AccountPanel()
-        self.account_panel.setMaximumWidth(760)
 
         input_row = QHBoxLayout()
         input_row.setContentsMargins(8, 7, 8, 7)
@@ -3580,23 +4685,16 @@ class DashboardScreen(QWidget):
         self.command_input.returnPressed.connect(self.send_command)
         self.voice_waveform = VoiceWaveform()
 
-        self.mic_btn = QPushButton("🎤")
-        self.mic_btn.setObjectName("mic")
+        self.mic_btn = ModeIconButton("mic", "Dicter une commande", COLORS["cyan"], checkable=False)
         self.mic_btn.setFixedSize(40, 40)
-        self.mic_btn.setToolTip("Dicter une commande")
         self.mic_btn.clicked.connect(self.handle_mic)
 
-        self.touchless_btn = QPushButton("✋")
-        self.touchless_btn.setObjectName("mic")
+        self.touchless_btn = ModeIconButton("touch", "Contrôler l'écran avec la main", COLORS["green"])
         self.touchless_btn.setFixedSize(42, 40)
-        self.touchless_btn.setCheckable(True)
-        self.touchless_btn.setToolTip("Contrôler l'écran avec la main")
         self.touchless_btn.clicked.connect(self.toggle_touchless_mode)
 
-        self.keyboard_btn = QPushButton("⌨")
-        self.keyboard_btn.setObjectName("mic")
+        self.keyboard_btn = ModeIconButton("keyboard", "Afficher le clavier Touchless", COLORS["accent"], checkable=False)
         self.keyboard_btn.setFixedSize(42, 40)
-        self.keyboard_btn.setToolTip("Afficher le clavier Touchless")
         self.keyboard_btn.clicked.connect(self.toggle_touchless_keyboard)
         self.keyboard_btn.hide()
 
@@ -3614,9 +4712,21 @@ class DashboardScreen(QWidget):
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(12)
-        header_row.addWidget(self.welcome_label, 1)
-        header_row.addWidget(self.dashboard_theme_btn, 0, Qt.AlignmentFlag.AlignTop)
-        header_row.addWidget(self.mini_mode_btn, 0, Qt.AlignmentFlag.AlignTop)
+        left_spacer = QWidget()
+        left_spacer.setFixedWidth(270)
+        header_row.addWidget(left_spacer)
+        header_row.addStretch()
+        header_row.addWidget(self.mode_switch, 0, Qt.AlignmentFlag.AlignCenter)
+        header_row.addStretch()
+        header_actions = QWidget()
+        header_actions.setFixedWidth(270)
+        header_actions_layout = QHBoxLayout(header_actions)
+        header_actions_layout.setContentsMargins(0, 0, 0, 0)
+        header_actions_layout.setSpacing(8)
+        header_actions_layout.addWidget(self.live_date_time)
+        header_actions_layout.addWidget(self.dashboard_theme_btn)
+        header_actions_layout.addStretch()
+        header_row.addWidget(header_actions, 0, Qt.AlignmentFlag.AlignRight)
         content_layout.addLayout(header_row)
 
         composer = QFrame()
@@ -3628,17 +4738,14 @@ class DashboardScreen(QWidget):
         chat_layout = QVBoxLayout(self.chat_page)
         chat_layout.setContentsMargins(0, 0, 0, 0)
         chat_layout.setSpacing(12)
-        chat_layout.addLayout(mode_row)
         chat_layout.addWidget(self.conversation_stack, 1)
         chat_layout.addWidget(self.composer)
 
         self.settings_page = QWidget()
         settings_layout = QVBoxLayout(self.settings_page)
-        settings_layout.setContentsMargins(0, 18, 0, 0)
+        settings_layout.setContentsMargins(8, 18, 8, 0)
         settings_layout.setSpacing(12)
-        settings_layout.addStretch()
-        settings_layout.addWidget(self.account_panel, 0, Qt.AlignmentFlag.AlignHCenter)
-        settings_layout.addStretch()
+        settings_layout.addWidget(self.account_panel, 1)
 
         self.content_stack = QStackedWidget()
         self.content_stack.addWidget(self.chat_page)
@@ -3653,6 +4760,22 @@ class DashboardScreen(QWidget):
         self.setLayout(main_layout)
         self.apply_sidebar_state(save=False)
         self.update_mode_ui()
+        QTimer.singleShot(0, self.play_dashboard_entrance)
+
+    def play_dashboard_entrance(self):
+        """Entrée discrète des contrôles, sans perturber la conversation."""
+        self._entry_animations = []
+        for widget, delay in ((self.mode_switch, 0), (self.composer, 90)):
+            effect = QGraphicsOpacityEffect(widget)
+            effect.setOpacity(0.0)
+            widget.setGraphicsEffect(effect)
+            animation = QPropertyAnimation(effect, b"opacity", self)
+            animation.setStartValue(0.0)
+            animation.setEndValue(1.0)
+            animation.setDuration(260)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._entry_animations.append((effect, animation))
+            QTimer.singleShot(delay, animation.start)
 
     def toggle_sidebar(self):
         self.sidebar_collapsed = not self.sidebar_collapsed
@@ -3671,21 +4794,89 @@ class DashboardScreen(QWidget):
         self.sidebar_scroll.setVisible(not collapsed)
         self.sidebar_toggle_btn.setText("›" if collapsed else "‹")
         self.sidebar_toggle_btn.setToolTip("Afficher le menu" if collapsed else "Replier le menu")
-        self.new_chat_btn.setText("＋" if collapsed else "＋  Nouvelle conversation")
-        self.settings_nav.setText("⚙" if collapsed else "⚙  Paramètres")
-        self.logout_btn.setText("⇥" if collapsed else "⇥  Se déconnecter")
+        self.new_chat_btn.setText("N" if collapsed else "Nouvelle conversation")
+        self.settings_nav.setText("P" if collapsed else "Paramètres")
+        self.logout_btn.setText("S" if collapsed else "Se déconnecter")
         if save:
             save_sidebar_collapsed(collapsed)
 
     def mode_placeholder(self):
         if self.interaction_mode == "commande":
-            return "Mode commande : ouvre Word, cherche sur Google, envoie un message..."
-        return "Mode discussion : parle-moi normalement..."
+            return "Écrivez une commande…"
+        return "Écrivez votre message…"
 
     def mode_response(self):
         if self.interaction_mode == "commande":
             return "Mode Commande activé. Donne-moi une action claire et je l'exécute."
         return "Mode Discussion activé. On peut parler normalement, sans lancer d'action par erreur."
+
+    def open_schedule_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Programmer une commande")
+        dialog.setMinimumWidth(430)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(12)
+
+        title = QLabel("Programmer une commande")
+        title.setStyleSheet("font-size: 20px; font-weight: 800;")
+        subtitle = QLabel("iArtios l'exécutera à l'heure choisie, tant que l'application reste ouverte.")
+        subtitle.setWordWrap(True)
+        subtitle.setObjectName("subtitle")
+
+        command_input = QLineEdit(self.command_input.text().strip())
+        command_input.setPlaceholderText("Ex. ouvre Word et crée un document")
+        when_input = QDateTimeEdit(QDateTime.currentDateTime().addSecs(300))
+        when_input.setCalendarPopup(True)
+        when_input.setDisplayFormat("dd/MM/yyyy  HH:mm")
+        error_label = QLabel("")
+        error_label.setStyleSheet(f"color: {COLORS['danger']}; font-size: 12px;")
+        confirm_btn = QPushButton("Programmer")
+        confirm_btn.setObjectName("primary")
+
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        layout.addWidget(QLabel("Commande"))
+        layout.addWidget(command_input)
+        layout.addWidget(QLabel("Date et heure"))
+        layout.addWidget(when_input)
+        layout.addWidget(error_label)
+        layout.addWidget(confirm_btn)
+
+        def schedule():
+            command = command_input.text().strip()
+            delay_ms = QDateTime.currentDateTime().msecsTo(when_input.dateTime())
+            if not command:
+                error_label.setText("Écris la commande à programmer.")
+                return
+            if delay_ms < 1000:
+                error_label.setText("Choisis une date et une heure dans le futur.")
+                return
+
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+
+            def run_scheduled_command():
+                if timer in self._scheduled_command_timers:
+                    self._scheduled_command_timers.remove(timer)
+                self.set_interaction_mode("commande", announce=False)
+                self.app_window.broadcast_bubble(
+                    f"C'est l'heure : j'exécute la commande programmée « {command} ».",
+                    is_user=False,
+                )
+                self.submit_command(command)
+
+            timer.timeout.connect(run_scheduled_command)
+            timer.start(delay_ms)
+            self._scheduled_command_timers.append(timer)
+            self.app_window.broadcast_bubble(
+                f"Commande programmée pour le {when_input.dateTime().toString('dd/MM à HH:mm')} : « {command} ».",
+                is_user=False,
+            )
+            dialog.accept()
+
+        confirm_btn.clicked.connect(schedule)
+        dialog.exec()
 
     def update_mode_ui(self):
         is_command = self.interaction_mode == "commande"
@@ -3696,14 +4887,12 @@ class DashboardScreen(QWidget):
         if hasattr(self, "command_input"):
             self.command_input.setPlaceholderText(self.mode_placeholder())
         if hasattr(self, "conversation_stack"):
-            self.conversation_stack.setCurrentWidget(
-                self.command_landing if is_command else self.conversation_view
-            )
-        if hasattr(self, "command_skateboard"):
+            self.conversation_stack.setCurrentWidget(self.conversation_view)
+        if hasattr(self, "command_atmosphere"):
             if is_command:
-                self.command_skateboard.timer.start()
+                self.command_atmosphere.timer.start()
             else:
-                self.command_skateboard.timer.stop()
+                self.command_atmosphere.timer.stop()
         floating = getattr(self.app_window, "floating_assistant", None)
         if floating is not None:
             floating.set_interaction_mode(self.interaction_mode)
@@ -3713,12 +4902,23 @@ class DashboardScreen(QWidget):
         changed = mode != self.interaction_mode
         self.interaction_mode = mode
         self.update_mode_ui()
+        if changed and not self.active_historique:
+            self.conversation_view.clear_messages()
+            self.app_window.floating_assistant.conversation_view.clear_messages()
+            self.invite_mode_choice()
         if announce and changed:
             self.show_chat_view()
             self.app_window.broadcast_bubble(self.mode_response(), is_user=False)
 
     def invite_mode_choice(self):
-        return
+        self.conversation_view.hide_welcome()
+        self.app_window.floating_assistant.conversation_view.hide_welcome()
+        message = (
+            "Quelle commande voulez-vous exécuter ?"
+            if self.interaction_mode == "commande"
+            else "Bonjour, comment puis-je vous aider ?"
+        )
+        self.app_window.broadcast_bubble(message, is_user=False, animate_text=True)
 
     def switch_mode_from_text(self, texte, announce=True):
         compact = (texte or "").lower().strip()
@@ -3745,12 +4945,12 @@ class DashboardScreen(QWidget):
 
     def set_user(self, prenom, user_data=None):
         self.user_prenom = prenom or "Utilisateur"
-        self.welcome_label.setText("iArtios")
         merged = {"prenom": self.user_prenom}
         if user_data:
             merged.update(user_data)
         self.current_user_data = merged
         self.active_historique = []
+        self._active_history_thread = None
         self.historique = load_backend_account_history(merged)
         if self.historique is None:
             self.historique = []
@@ -3764,18 +4964,21 @@ class DashboardScreen(QWidget):
 
     def show_settings_view(self):
         self.content_stack.setCurrentWidget(self.settings_page)
-        self.welcome_label.setText("Paramètres")
         self.account_panel.set_edit_mode(True)
         self.account_panel.subtitle.setText("Vous pouvez modifier le compte")
+        self.account_panel.play_entrance()
 
     def show_chat_view(self):
         self.content_stack.setCurrentWidget(self.chat_page)
-        self.welcome_label.setText("iArtios")
 
     def new_conversation(self):
         self.show_chat_view()
         self.process_strip.stop()
         self.active_historique = []
+        self._active_history_thread = None
+        self.historique_list.setCurrentItem(None)
+        self.historique_list.clearSelection()
+        self.update_history_selection(None, None)
         self.set_interaction_mode("discussion")
         self.conversation_view.clear_messages()
         self.app_window.floating_assistant.conversation_view.clear_messages()
@@ -3794,12 +4997,23 @@ class DashboardScreen(QWidget):
 
     def reload_history_list(self):
         self.historique_list.clear()
-        for entry in self.historique:
+        # L'historique interne reste chronologique pour le contexte de l'agent,
+        # tandis que l'interface affiche d'abord les conversations récentes.
+        for entry in reversed(self.historique):
             self.add_history_list_item(entry)
+        self.update_history_selection(self.historique_list.currentItem(), None)
         if hasattr(self, "delete_history_btn"):
             self.delete_history_btn.setEnabled(bool(self.historique))
 
-    def add_history_list_item(self, entry):
+    def update_history_selection(self, current, _previous=None):
+        """Garde l'échange actif lisible et les autres lignes gris clair."""
+        for row in range(self.historique_list.count()):
+            item = self.historique_list.item(row)
+            row_widget = self.historique_list.itemWidget(item)
+            if isinstance(row_widget, HistoryConversationRow):
+                row_widget.set_selected(item is current)
+
+    def add_history_list_item(self, entry, prepend=False):
         question = str(entry.get("conversation", ""))
         title = question[:34] + ("..." if len(question) > 34 else "")
         item = QListWidgetItem()
@@ -3809,34 +5023,61 @@ class DashboardScreen(QWidget):
         row_widget = HistoryConversationRow(
             title,
             question,
-            lambda _checked=False, current=item: self.delete_history_item(current),
+            lambda _checked=False, current=item, current_entry=entry: self.delete_history_item(
+                current, current_entry
+            ),
         )
 
         row_widget.adjustSize()
         item.setSizeHint(QSize(row_widget.sizeHint().width(), 46))
-        self.historique_list.addItem(item)
+        if prepend:
+            self.historique_list.insertItem(0, item)
+        else:
+            self.historique_list.addItem(item)
         self.historique_list.setItemWidget(item, row_widget)
         return item
 
-    def delete_history_item(self, item):
-        row = self.historique_list.row(item)
-        if row < 0 or row >= len(self.historique):
+    def refresh_history_list_item(self, entry):
+        """Actualise une ligne après un nouveau message, sans en ajouter une autre."""
+        for row in range(self.historique_list.count()):
+            item = self.historique_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) is entry:
+                question = str(entry.get("conversation", ""))
+                title = question[:34] + ("..." if len(question) > 34 else "")
+                item.setToolTip(question)
+                row_widget = self.historique_list.itemWidget(item)
+                if isinstance(row_widget, HistoryConversationRow):
+                    row_widget.label.setText(title)
+                    row_widget.label.setToolTip(question)
+                return
+
+    def delete_history_item(self, item, entry=None):
+        entry = entry or item.data(Qt.ItemDataRole.UserRole)
+        if not entry:
             return
-        entry = self.historique[row]
+        history_index = next(
+            (index for index, candidate in enumerate(self.historique) if candidate is entry),
+            -1,
+        )
+        if history_index < 0:
+            return
         question = str(entry.get("conversation", ""))
         dialog = ThemedDeleteDialog(question[:150], parent=self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        self.historique.pop(row)
+        self.historique.pop(history_index)
         self.active_historique = [
             active for active in self.active_historique
             if active is not entry and active != entry
         ]
-        self.historique_list.takeItem(row)
+        if self._active_history_thread is entry:
+            self._active_history_thread = None
+        self.historique_list.takeItem(self.historique_list.row(item))
         self.account_panel.update_history(self.historique)
         self.delete_history_btn.setEnabled(bool(self.historique))
         delete_backend_history_async(self.current_user_data, entry)
+        show_success_toast(self, "La conversation a bien été supprimée.", "Suppression effectuée")
 
     def delete_selected_history(self):
         if not self.historique:
@@ -3847,24 +5088,34 @@ class DashboardScreen(QWidget):
             return
         self.historique.clear()
         self.active_historique.clear()
+        self._active_history_thread = None
         self.historique_list.clear()
         delete_backend_history_async(self.current_user_data, clear_all=True)
 
         self.account_panel.update_history(self.historique)
         self.delete_history_btn.setEnabled(bool(self.historique))
+        show_success_toast(self, "Toutes les conversations ont été supprimées.", "Suppression effectuée")
 
     def show_history_item(self, item):
         entry = item.data(Qt.ItemDataRole.UserRole)
         if not entry:
             return
         self.show_chat_view()
-        self.active_historique = [entry]
+        messages = entry.get("messages")
+        self.active_historique = list(messages) if isinstance(messages, list) and messages else [entry]
+        self._active_history_thread = entry
         self.conversation_view.clear_messages()
         self.app_window.floating_assistant.conversation_view.clear_messages()
-        question = entry.get("conversation", "")
-        result = entry.get("resultat", "")
-        self.app_window.broadcast_bubble(question, is_user=True)
-        self.app_window.broadcast_bubble(str(result), is_user=False)
+        for turn in self.active_historique:
+            question = turn.get("conversation", "")
+            result = turn.get("resultat", "")
+            message = turn.get("message", "")
+            if question:
+                self.app_window.broadcast_bubble(str(question), is_user=True)
+            if message:
+                self.app_window.broadcast_bubble(str(message), is_user=False)
+            if result and result != message:
+                self.app_window.broadcast_bubble(str(result), is_user=False)
 
     def handle_mic(self):
         self.toggle_voice_dictation(self.command_input)
@@ -3916,7 +5167,8 @@ class DashboardScreen(QWidget):
         self._touchless_cursor_position = None
         self._touchless_tracking = False
         self.touchless_btn.setChecked(False)
-        self.touchless_btn.setText("✋")
+        self.touchless_btn.icon = "touch"
+        self.touchless_btn.update()
         self.touchless_btn.setToolTip("Contrôler l'écran avec la main")
         self.keyboard_btn.hide()
         self.touchless_keyboard.hide()
@@ -4052,7 +5304,8 @@ class DashboardScreen(QWidget):
     def set_voice_recording(self, recording):
         self.voice_waveform.setVisible(recording)
         self.voice_waveform.set_level(0.0)
-        self.mic_btn.setText("■" if recording else "🎤")
+        self.mic_btn.icon = "recording" if recording else "mic"
+        self.mic_btn.update()
         self.mic_btn.setToolTip("Arrêter la dictée" if recording else "Dicter une commande")
         self.app_window.floating_assistant.set_voice_recording(recording)
 
@@ -4077,6 +5330,35 @@ class DashboardScreen(QWidget):
     def send_command(self):
         texte = self.command_input.text().strip()
         self.submit_command(texte)
+
+    def is_generic_music_request(self, texte):
+        """Détecte « lance-moi une musique » sans titre ni ambiance précisée."""
+        if self.interaction_mode != "commande":
+            return False
+        text = " ".join((texte or "").casefold().split())
+        if not re.search(r"\b(?:lance|lancer|mets|mettre|joue|jouer|ecoute|écoute)\b", text):
+            return False
+        media = re.search(r"\b(?:musique|music|chanson|son)\b(?P<tail>.*)$", text)
+        if not media:
+            return False
+        tail = media.group("tail").strip(" .,!?:;-")
+        tail = re.sub(r"\b(?:stp|svp|s'il te plait|s il te plait|please|pour moi)\b", "", tail).strip(" .,!?:;-")
+        return not tail
+
+    def offer_music_moods(self):
+        choices = [
+            ("Détente", "chill relaxante"),
+            ("Énergie", "énergique motivante"),
+            ("Concentration", "pour se concentrer"),
+            ("Nostalgie", "nostalgique"),
+            ("Soirée", "pour faire la fête"),
+            ("Surprise", "pop du moment"),
+        ]
+        self.app_window.broadcast_bubble("Bien sûr ! Quelle ambiance veux-tu ?", is_user=False)
+        self.app_window.broadcast_music_mood_choices(
+            choices,
+            lambda query: self.submit_command(f"lance une musique {query}"),
+        )
 
     def submit_command(self, texte):
         if not texte:
@@ -4105,6 +5387,11 @@ class DashboardScreen(QWidget):
         # 1) On affiche tout de suite le message de l'utilisateur, dans les
         # DEUX vues (tableau de bord + panneau flottant) en meme temps.
         self.app_window.broadcast_bubble(texte, is_user=True)
+        if self.is_generic_music_request(texte):
+            self.command_input.clear()
+            self.app_window.floating_assistant.command_input.clear()
+            self.offer_music_moods()
+            return
         self.conversation_stack.setCurrentWidget(self.conversation_view)
         self.command_input.clear()
         self.command_input.setEnabled(False)
@@ -4185,16 +5472,44 @@ class DashboardScreen(QWidget):
                 self.app_window.broadcast_remove(self._typing_pair)
                 self._typing_pair = None
 
-            entry = {
+            turn = {
                 "conversation": texte_original,
-                "resultat": resultat if resultat is not None else message
+                "resultat": resultat if resultat is not None else message,
+                "message": message,
             }
-            self.historique.append(entry)
-            self.active_historique.append(entry)
-            history_id = save_backend_history_entry(self.current_user_data, entry)
-            if history_id is not None:
-                entry["id"] = history_id
-            self.add_history_list_item(entry)
+            # Une conversation est une seule ligne dans la barre latérale. Les
+            # échanges suivants enrichissent cette même entrée au lieu d'en
+            # créer une nouvelle pour chaque message.
+            entry = self._active_history_thread
+            if entry is None:
+                entry = {
+                    "conversation": texte_original,
+                    "resultat": turn["resultat"],
+                    "messages": [turn],
+                }
+                self.historique.append(entry)
+                self._active_history_thread = entry
+                history_id = save_backend_history_entry(self.current_user_data, entry)
+                if history_id is not None:
+                    entry["id"] = history_id
+                created_item = self.add_history_list_item(entry, prepend=True)
+                self.historique_list.setCurrentItem(created_item)
+                self.update_history_selection(created_item, None)
+            else:
+                messages = entry.setdefault("messages", [])
+                # Une entrée créée avec une ancienne version peut ne pas avoir
+                # encore de liste de messages : on préserve alors son échange.
+                if not messages and (entry.get("conversation") or entry.get("resultat")):
+                    messages.append({
+                        "conversation": entry.get("conversation", ""),
+                        "resultat": entry.get("resultat", ""),
+                    })
+                messages.append(turn)
+                entry["resultat"] = turn["resultat"]
+                update_backend_history_async(self.current_user_data, entry)
+                self.refresh_history_list_item(entry)
+
+            self.active_historique.append(turn)
             self.account_panel.update_history(self.historique)
 
             # On affiche d'abord ce que dit iArtios, puis le resultat de l'action s'il y en a un
@@ -4273,10 +5588,8 @@ class FloatingAssistant(QWidget):
         self.command_input.returnPressed.connect(self.send_panel_command)
         self.voice_waveform = VoiceWaveform()
         self.voice_waveform.setFixedSize(70, 30)
-        self.mic_btn = QPushButton("🎤")
-        self.mic_btn.setObjectName("mic")
+        self.mic_btn = ModeIconButton("mic", "Dicter une commande", COLORS["cyan"], checkable=False)
         self.mic_btn.setFixedSize(36, 36)
-        self.mic_btn.setToolTip("Dicter une commande")
         self.mic_btn.clicked.connect(self.handle_mic)
         self.send_btn = QPushButton("Envoyer")
         self.send_btn.setObjectName("primary")
@@ -4289,22 +5602,21 @@ class FloatingAssistant(QWidget):
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(8, 8, 8, 0)
         mode_row.setSpacing(6)
-        self.discussion_mode_btn = QPushButton("Discussion")
-        self.discussion_mode_btn.setObjectName("modeButton")
-        self.discussion_mode_btn.setCheckable(True)
-        self.discussion_mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.discussion_mode_btn = ModeIconButton("discussion", "Mode Discussion", COLORS["accent"])
         self.discussion_mode_btn.clicked.connect(
             lambda: self.app_window.dashboard_screen.set_interaction_mode("discussion", announce=False)
         )
-        self.command_mode_btn = QPushButton("Commande")
-        self.command_mode_btn.setObjectName("modeButton")
-        self.command_mode_btn.setCheckable(True)
-        self.command_mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.command_mode_btn = ModeIconButton("command", "Mode Commande", COLORS["cyan"])
         self.command_mode_btn.clicked.connect(
             lambda: self.app_window.dashboard_screen.set_interaction_mode("commande", announce=False)
         )
+        self.schedule_mode_btn = ModeIconButton("schedule", "Programmer une commande", COLORS["green"], checkable=False)
+        self.schedule_mode_btn.clicked.connect(
+            lambda: self.app_window.dashboard_screen.open_schedule_dialog()
+        )
         mode_row.addWidget(self.discussion_mode_btn)
         mode_row.addWidget(self.command_mode_btn)
+        mode_row.addWidget(self.schedule_mode_btn)
 
         self.composer = QFrame()
         self.composer.setObjectName("composer")
@@ -4363,7 +5675,8 @@ class FloatingAssistant(QWidget):
     def set_voice_recording(self, recording):
         self.voice_waveform.setVisible(recording)
         self.voice_waveform.set_level(0.0)
-        self.mic_btn.setText("■" if recording else "🎤")
+        self.mic_btn.icon = "recording" if recording else "mic"
+        self.mic_btn.update()
         self.mic_btn.setToolTip("Arrêter la dictée" if recording else "Dicter une commande")
 
     def set_voice_level(self, level):
@@ -4375,9 +5688,9 @@ class FloatingAssistant(QWidget):
         self.command_mode_btn.setChecked(is_command)
         if not self.command_input.placeholderText() in {"J'écoute...", "Transcription..."}:
             if is_command:
-                self.command_input.setPlaceholderText("Commande à exécuter...")
+                self.command_input.setPlaceholderText("Écrivez une commande…")
             else:
-                self.command_input.setPlaceholderText("Discussion libre...")
+                self.command_input.setPlaceholderText("Écrivez votre message…")
 
 
 class FloatingBubble(QWidget):
@@ -4551,6 +5864,11 @@ class MainWindow(QMainWindow):
         for conversation in self.findChildren(ConversationView):
             conversation.apply_theme(COLORS)
         self.floating_assistant.conversation_view.apply_theme(COLORS)
+        self.dashboard_screen.update_history_selection(
+            self.dashboard_screen.historique_list.currentItem(), None
+        )
+        for clock in self.findChildren(LiveDateTimeWidget):
+            clock.apply_theme()
 
         for title in self.findChildren(FlyingLettersTitle):
             title.update()
@@ -4602,7 +5920,7 @@ class MainWindow(QMainWindow):
         self.floating_assistant.set_input_enabled(True)
         self.play_transition("bye.json", 0)
 
-    def broadcast_bubble(self, text, is_user, is_typing=False):
+    def broadcast_bubble(self, text, is_user, is_typing=False, animate_text=False):
         """
         Ajoute une bulle a la fois dans le tableau de bord ET dans le panneau
         flottant : c'est TOUJOURS la meme conversation, peu importe la vue
@@ -4611,9 +5929,19 @@ class MainWindow(QMainWindow):
         broadcast_remove() si besoin de la retirer plus tard (ex: message
         "en train d'écrire").
         """
-        row_dashboard = self.dashboard_screen.conversation_view.add_bubble(text, is_user, is_typing)
-        row_floating = self.floating_assistant.conversation_view.add_bubble(text, is_user, is_typing)
+        row_dashboard = self.dashboard_screen.conversation_view.add_bubble(
+            text, is_user, is_typing, animate_text
+        )
+        row_floating = self.floating_assistant.conversation_view.add_bubble(
+            text, is_user, is_typing, animate_text
+        )
         return (row_dashboard, row_floating)
+
+    def broadcast_music_mood_choices(self, choices, on_choice):
+        """Affiche les mêmes choix musicaux dans la vue principale et flottante."""
+        dashboard_row = self.dashboard_screen.conversation_view.add_music_mood_choices(choices, on_choice)
+        floating_row = self.floating_assistant.conversation_view.add_music_mood_choices(choices, on_choice)
+        return (dashboard_row, floating_row)
 
     def broadcast_remove(self, pair):
         if not pair:
@@ -4646,11 +5974,13 @@ if __name__ == "__main__":
             faulthandler.enable(crash_log)
             log_debug("Starting iArtios desktop app")
             configure_application_identity()
+            start_embedded_backend()
             app = SafeApplication(sys.argv)
             app.setApplicationName("iArtios")
             app.setApplicationDisplayName("iArtios")
             app.setWindowIcon(make_lottie_icon("newlogo.json", 512))
             app.setStyleSheet(STYLE_SHEET)
+            app.aboutToQuit.connect(stop_embedded_backend)
             window = MainWindow()
             window.show()
             sys.exit(app.exec())

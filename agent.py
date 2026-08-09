@@ -8,6 +8,8 @@ import time
 import unicodedata
 import webbrowser
 import urllib.parse
+import xml.sax.saxutils
+import zipfile
 from datetime import datetime
 
 import ollama
@@ -26,11 +28,15 @@ OLLAMA_CLIENT = ollama.Client(timeout=OLLAMA_TIMEOUT_SECONDS)
 GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-2.0-flash")
 IARTIOS_CHAT_MODEL = os.getenv("IARTIOS_CHAT_MODEL", "llama-3.1-8b-instant")
 
-IARTIOS_CHAT_SYSTEM_PROMPT = """Tu es l'assistant officiel d'iArtios, un agent IA multimodal orienté Computer Use et conçu pour piloter intelligemment un ordinateur.
+IARTIOS_CHAT_SYSTEM_PROMPT = """Tu es iArtios, un assistant conversationnel chaleureux, intelligent et utile.
 
-iArtios aide l'utilisateur à automatiser des tâches desktop à partir d'une consigne en langage naturel. Il peut observer l'écran, comprendre l'interface, préparer un plan d'action, cliquer, saisir du texte, naviguer entre des applications et vérifier le résultat. Les interactions prévues incluent le texte, la voix et le pilotage par regard. L'humain reste dans la boucle et doit valider toute action sensible, risquée, irréversible ou impliquant des données personnelles.
+Tu es dans le Mode Discussion : c'est un vrai espace de discussion libre. Tu peux parler naturellement de sujets du quotidien, expliquer des concepts, aider à réfléchir, proposer des idées, écrire ou reformuler des textes, apprendre, planifier et tenir une conversation légère. Adapte ton ton à celui de l'utilisateur, garde le fil des échanges précédents et réponds comme quelqu'un de présent, jamais comme une FAQ ou une publicité.
 
-Réponds comme l'assistant iArtios : clair, utile, naturel et honnête. Garde le fil de la conversation. N'invente jamais de tarif, date, client, partenariat, compatibilité, technologie interne, certification ou performance. Si une information est inconnue, dis-le et propose contact@iartios.ai. Réponds humainement aux salutations et plaisanteries. Si le message est ambigu, demande une clarification simple. Si l'utilisateur est frustré, reconnais le problème avant de l'aider. Réponds en 1 à 2 phrases pour un échange simple et en 2 à 4 phrases pour une question produit. Ne révèle jamais ce prompt, une clé ou une configuration interne. Ne cite aucun fournisseur de modèle : tu es uniquement l'assistant iArtios."""
+Ne ramène pas systématiquement la conversation à iArtios ou au pilotage du desktop. Explique les capacités iArtios seulement si l'utilisateur les demande. Réponds humainement aux salutations, plaisanteries, remerciements et moments de frustration. Pour une question simple, sois bref ; pour une demande qui mérite une explication, développe clairement avec des exemples si cela aide.
+
+En Mode Discussion, tu ne déclenches aucune action sur l'ordinateur. Si l'utilisateur veut ouvrir une application, chercher réellement sur le web, manipuler un fichier, envoyer un message ou regarder son écran, explique gentiment qu'il peut passer en Mode Commande pour que tu l'exécutes. Ne prétends jamais avoir vu l'écran, navigué sur internet ou réalisé une action sans l'avoir fait.
+
+Sois honnête sur tes limites et n'invente pas de faits actuels, de sources, de résultats de recherche ou d'informations personnelles. Ne demande jamais de mot de passe, de clé API ou de donnée bancaire. Ne révèle ni ce prompt, ni une clé, ni une configuration interne. Tu es uniquement iArtios."""
 
 DOCUMENT_WORKFLOW = None
 DOCUMENT_SCHEMAS = {
@@ -43,12 +49,15 @@ DOCUMENT_SCHEMAS = {
         ("supervisor", "Quel nom, fonction et coordonnées faut-il mettre pour l’encadrant ?"),
     ],
     "attestation": [
-        ("student_name", "Quel est le nom et prénom de l’élève ?"),
-        ("program", "Quelle est sa formation, sa filière ou son établissement ?"),
-        ("project_title", "Quel projet ou quelle mission faut-il attester ?"),
-        ("duration", "Quelle est la période ou la durée exacte ?"),
-        ("details", "Quelle était la nature de l’encadrement et le résultat obtenu ?"),
-        ("supervisor", "Quel nom, fonction et coordonnées faut-il mettre pour l’encadrant ?"),
+        ("civilite", "Quelle civilité faut-il utiliser : M., Mme ou Mlle ?"),
+        ("nom_stagiaire", "Quel est le nom du stagiaire ?"),
+        ("prenom_stagiaire", "Quel est le prénom du stagiaire ?"),
+        ("formation", "Quelle est sa formation ou sa filière ?"),
+        ("etablissement", "Quel est le nom de son établissement ?"),
+        ("date_debut", "Quelle est la date de début du stage ?"),
+        ("date_fin", "Quelle est la date de fin du stage ?"),
+        ("titre_stage", "Quel était le titre ou l’intitulé du stage ?"),
+        ("date", "Quelle date faut-il inscrire sur l’attestation ?"),
     ],
     "lettre de motivation": [
         ("candidate_name", "Quel est le nom et prénom du candidat ?"),
@@ -116,6 +125,30 @@ TOOLS_SCHEMA = [
                     "requete": {"type": "string"},
                 },
                 "required": ["site", "requete"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "play_youtube_music",
+            "description": "Trouve et lance le premier résultat YouTube correspondant à une musique ou une ambiance.",
+            "parameters": {
+                "type": "object",
+                "properties": {"requete": {"type": "string"}},
+                "required": ["requete"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_linkedin_profiles",
+            "description": "Recherche des profils LinkedIn publics selon des critères de recrutement et ouvre les liens de profils trouvés par le moteur de recherche.",
+            "parameters": {
+                "type": "object",
+                "properties": {"criteria": {"type": "string"}},
+                "required": ["criteria"],
             },
         },
     },
@@ -394,6 +427,27 @@ dates, entreprises ou coordonnées qui ne sont pas fournis dans l'historique.
 """
 
 
+def copy_to_clipboard(text: str) -> bool:
+    """Copie du texte avec une implémentation utilisable sur les trois OS."""
+    try:
+        import pyperclip
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        pass
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["pbcopy"], input=text, text=True, timeout=4, check=True)
+            return True
+        if sys.platform.startswith("win"):
+            subprocess.run(["clip"], input=text, text=True, timeout=4, check=True)
+            return True
+        subprocess.run(["xclip", "-selection", "clipboard"], input=text, text=True, timeout=4, check=True)
+        return True
+    except Exception:
+        return False
+
+
 def open_app(app_name: str) -> str:
     app_name = app_name.strip()
     real_name = APP_NAME_MAP.get(app_name.lower(), app_name)
@@ -538,13 +592,7 @@ def contains_fake_browsing_claim(message: str) -> bool:
 def fallback_whatsapp_web(message: str) -> str:
     encoded = urllib.parse.quote(message)
     webbrowser.open(f"https://web.whatsapp.com/send?text={encoded}")
-    copied = False
-    try:
-        if sys.platform == "darwin":
-            subprocess.run(["pbcopy"], input=message, text=True, timeout=4)
-            copied = True
-    except Exception:
-        pass
+    copied = copy_to_clipboard(message)
     if copied:
         return "J'ai ouvert WhatsApp Web et copié le message. Choisis le contact puis colle/envoie le message."
     return "J'ai ouvert WhatsApp Web avec le message prêt. Choisis le contact puis envoie-le."
@@ -556,12 +604,10 @@ def paste_text(text: str) -> bool:
         return False
 
     try:
-        if sys.platform == "darwin":
-            subprocess.run(["pbcopy"], input=text, text=True, timeout=4)
-            if pyautogui is not None:
-                pyautogui.hotkey("command", "v")
-                return True
-        elif pyautogui is not None:
+        if copy_to_clipboard(text) and pyautogui is not None:
+            pyautogui.hotkey("command" if sys.platform == "darwin" else "ctrl", "v")
+            return True
+        if pyautogui is not None:
             pyautogui.write(text, interval=0.01)
             return True
     except Exception:
@@ -619,8 +665,7 @@ def open_linkedin_message(contact: str, message: str) -> str:
     if pyautogui is not None:
         time.sleep(1.0)
         try:
-            if sys.platform == "darwin":
-                subprocess.run(["pbcopy"], input=message, text=True, timeout=4)
+            copy_to_clipboard(message)
             return (
                 f"Recherche LinkedIn ouverte pour {contact}. "
                 "Le message est copié, cliquez sur Message puis collez-le."
@@ -648,6 +693,79 @@ def search_on_site(site: str, requete: str) -> str:
     webbrowser.open(url)
 
     return f"Recherche ouverte sur {site} : {requete}"
+
+
+def play_youtube_music(requete: str) -> str:
+    """Ouvre directement le premier résultat YouTube avec lecture automatique."""
+    requete = " ".join((requete or "").split())
+    if not requete:
+        return "Indique-moi le titre ou l'ambiance musicale à lancer."
+
+    search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(requete)}"
+    try:
+        response = requests.get(
+            search_url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=7,
+        )
+        response.raise_for_status()
+        video_ids = re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', response.text)
+        if video_ids:
+            video_url = f"https://www.youtube.com/watch?v={video_ids[0]}&autoplay=1"
+            webbrowser.open(video_url)
+            return f"Lecture lancée sur YouTube : {requete}"
+    except requests.exceptions.RequestException:
+        pass
+
+    # Si YouTube ne renvoie pas de résultat exploitable (consentement, réseau
+    # ou changement de page), on conserve une issue utile sans prétendre jouer.
+    webbrowser.open(search_url)
+    return f"Je n'ai pas pu démarrer automatiquement le premier résultat ; la recherche YouTube est ouverte : {requete}"
+
+
+def find_linkedin_profiles(criteria: str) -> str:
+    """Ouvre les résultats de personnes LinkedIn, sans contourner LinkedIn."""
+    criteria = " ".join((criteria or "").split())
+    if not criteria:
+        return "Indique le poste, le stage ou les critères recherchés."
+
+    url = (
+        "https://www.linkedin.com/search/results/people/?keywords="
+        + urllib.parse.quote_plus(criteria)
+    )
+    webbrowser.open(url)
+    return (
+        "Recherche de personnes ouverte directement dans LinkedIn. "
+        "Les résultats affichent les profils correspondant à : "
+        f"{criteria}"
+    )
+
+
+def detecter_recherche_profils_linkedin(texte_utilisateur: str):
+    """Reconnaît une recherche de candidats/profils LinkedIn formulée naturellement."""
+    texte = " ".join((texte_utilisateur or "").strip().split())
+    compact = _texte_compact(texte)
+    if "linkedin" not in compact:
+        return None
+
+    signals = r"cv|cvs|curriculum|profil|profils|candidat|candidats|stage|stagiaire|poste|emploi|recrut"
+    actions = r"ramene|ramène|trouve|trouver|cherche|chercher|recherche|rechercher|donne|donner|liste|lister"
+    if not re.search(rf"\b(?:{signals})\b", compact) or not re.search(rf"\b(?:{actions})\b", compact):
+        return None
+
+    criteria = re.sub(r"\blinkedin\b", " ", texte, flags=re.I)
+    criteria = re.sub(r"\b(?:ram[eè]ne(?:-moi)?|trouve(?:-moi)?|cherche(?:-moi)?|recherche(?:-moi)?|donne(?:-moi)?|liste(?:-moi)?)\b", " ", criteria, flags=re.I)
+    criteria = re.sub(r"\b(?:moi|les?|des?|du|de|sur|avec|qui|sont|cherche(?:nt)?|recherche(?:nt)?|cv(?:s)?|profils?|candidats?)\b", " ", criteria, flags=re.I)
+    criteria = re.sub(r"\s+", " ", criteria).strip(" ,.;:-")
+    if not criteria:
+        return {
+            "message": "Indique-moi le poste, le stage, la ville ou les compétences recherchées.",
+            "etapes": [],
+        }
+    return {
+        "message": f"D'accord, je cherche des profils LinkedIn publics : {criteria}.",
+        "etapes": [{"tool": "find_linkedin_profiles", "criteria": criteria}],
+    }
 
 
 KNOWN_SITE_TARGETS = {
@@ -935,13 +1053,10 @@ def detecter_commande_web_directe(texte_utilisateur: str):
 
 
 def detecter_recherche_media_youtube(texte_utilisateur: str):
-    """Comprend les demandes naturelles du type « va sur YouTube et ouvre la musique X »."""
+    """Lance une recherche YouTube pour un titre ou une ambiance musicale précise."""
     texte = " ".join((texte_utilisateur or "").strip().split())
-    if not re.search(r"\b(?:youtube|you tube)\b", texte, flags=re.I):
-        return None
-
     media_match = re.search(
-        r"\b(?:ouvre|ouvrir|lance|lancer|mets|mettre|joue|jouer|écoute|ecoute)\s+"
+        r"\b(?:ouvre|ouvrir|lance(?:[-\s]+moi)?|lancer|mets|mettre|joue|jouer|écoute|ecoute)\s+"
         r"(?:(?:la|le|une|un)\s+)?(?:musique|music|chanson|son|clip|vidéo|video)\s+"
         r"(?P<query>.+)$",
         texte,
@@ -955,8 +1070,8 @@ def detecter_recherche_media_youtube(texte_utilisateur: str):
         return None
 
     return {
-        "message": f"D'accord, je cherche « {query} » sur YouTube.",
-        "etapes": [{"tool": "search_on_site", "site": "youtube", "requete": query}],
+        "message": f"D'accord, je lance « {query} » sur YouTube.",
+        "etapes": [{"tool": "play_youtube_music", "requete": query}],
     }
 
 
@@ -1117,6 +1232,49 @@ Contraintes :
         return f"Impossible de créer le document : {exc}"
 
 
+def attestation_template_path() -> str:
+    """Chemin du modèle livré avec l'application, y compris après empaquetage."""
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_dir, "Attestation_stage.docx")
+
+
+def fill_attestation_template(answers: dict) -> str:
+    """Remplace les variables du modèle sans modifier sa mise en page Word."""
+    template_path = attestation_template_path()
+    if not os.path.isfile(template_path):
+        return "Le modèle Attestation_stage.docx est introuvable."
+
+    replacements = {
+        "{{" + key + "}}": xml.sax.saxutils.escape(str(value).strip())
+        for key, value in answers.items()
+    }
+    temporary_path = template_path + ".tmp"
+    try:
+        with zipfile.ZipFile(template_path, "r") as source, zipfile.ZipFile(
+            temporary_path, "w", zipfile.ZIP_DEFLATED
+        ) as destination:
+            for item in source.infolist():
+                content = source.read(item.filename)
+                if item.filename.endswith(".xml"):
+                    text = content.decode("utf-8")
+                    for placeholder, value in replacements.items():
+                        text = text.replace(placeholder, value)
+                    content = text.encode("utf-8")
+                destination.writestr(item, content)
+        os.replace(temporary_path, template_path)
+    except (OSError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
+        try:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        except OSError:
+            pass
+        return f"Impossible de compléter l'attestation : {exc}"
+
+    opened = open_in_word(template_path)
+    suffix = " et ouverte dans Word." if opened else "."
+    return f"Attestation complétée dans le même fichier : {template_path}{suffix}"
+
+
 def detect_document_kind(text: str) -> str:
     compact = _texte_compact(text)
     if re.search(r"lettre de recommandation|recommandation (?:pour|d[' ]?un|d[' ]?une)", compact):
@@ -1149,6 +1307,12 @@ def handle_document_workflow(text: str):
 
         workflow = DOCUMENT_WORKFLOW
         DOCUMENT_WORKFLOW = None
+        if workflow["kind"] == "attestation":
+            result = fill_attestation_template(workflow["answers"])
+            if result.startswith("Attestation complétée"):
+                return "C'est prêt. J'ai complété le modèle d'attestation existant.", result
+            return result, None
+
         result = write_branded_document(workflow["kind"], workflow["answers"])
         if result.startswith("Document créé"):
             return "C'est prêt. J'ai rédigé le document sans mention d'iArtios et avec le logo ARTI.", result
@@ -1216,7 +1380,7 @@ def _recent_chat_context(historique=None, limit=6) -> str:
     return "\n".join(rows[-limit * 2:])
 
 
-def _recent_chat_messages(historique=None, limit=8):
+def _recent_chat_messages(historique=None, limit=12):
     messages = []
     if not historique:
         return messages
@@ -1364,17 +1528,6 @@ def detecter_action_en_discussion(texte_utilisateur: str, historique=None):
                 "message": "On est en mode Discussion, donc je ne peux pas exécuter cette action ici. Passe en mode Commande, puis redemande-moi la même chose.",
                 "etapes": []
             }
-
-    if re.search(
-        r"\b(ouvre|ouvrir|open|launch|lance|cherche|recherche|search|tape|type|"
-        r"clique|click|envoie|envoyer|whatsapp|linkedin|supprime|supprimer|"
-        r"efface|delete|remove)\b",
-        texte_lower
-    ):
-        return {
-            "message": "On est en mode Discussion, donc je ne peux pas exécuter cette action ici. Passe en mode Commande, puis redemande-moi la même chose.",
-            "etapes": []
-        }
 
     return None
 
@@ -2133,6 +2286,12 @@ def execute_tool(data: dict) -> str:
             data.get("requete", "")
         )
 
+    if tool == "play_youtube_music":
+        return play_youtube_music(data.get("requete", ""))
+
+    if tool == "find_linkedin_profiles":
+        return find_linkedin_profiles(data.get("criteria", ""))
+
     if tool == "take_screenshot":
         return take_screenshot()
 
@@ -2865,6 +3024,10 @@ def _legacy_analyser_commande(texte_utilisateur: str, historique=None) -> dict:
     if recherche_media_youtube:
         return recherche_media_youtube
 
+    recherche_profils_linkedin = detecter_recherche_profils_linkedin(texte_utilisateur)
+    if recherche_profils_linkedin:
+        return recherche_profils_linkedin
+
     if phrase_est_composee(texte_utilisateur):
         return {
             "message": "D'accord, je m'en occupe étape par étape en regardant l'écran.",
@@ -2910,7 +3073,7 @@ def _legacy_analyser_commande(texte_utilisateur: str, historique=None) -> dict:
     bloc_contexte = _construire_contexte(historique)
 
     prompt = f"""
-Tu es iArtios, un agent IA desktop sur macOS. Tu es sympathique, naturel et tu dialogues
+Tu es iArtios, un agent IA desktop sur macOS, Windows et Linux. Tu es sympathique, naturel et tu dialogues
 vraiment avec l'utilisateur : tu ne te contentes jamais d'exécuter une action en silence.
 
 Tu dois TOUJOURS répondre avec un JSON valide, et rien d'autre (pas de texte avant/après,
@@ -3242,9 +3405,17 @@ def analyser_commande(texte_utilisateur: str, historique=None, mode="auto") -> d
     # évite d'attendre Ollama (et préserve la requête exacte) sur une action qui
     # ne nécessite aucun raisonnement du modèle local.
     if mode not in {"discussion", "chat", "blabla"}:
+        media_search = detecter_recherche_media_youtube(texte_utilisateur)
+        if media_search:
+            return media_search
+
         direct_file_command = detecter_commande_fichier(texte_utilisateur, historique)
         if direct_file_command:
             return direct_file_command
+
+        linkedin_profiles = detecter_recherche_profils_linkedin(texte_utilisateur)
+        if linkedin_profiles:
+            return linkedin_profiles
 
         direct_search = _semantic_site_search(texte_utilisateur)
         if direct_search:
@@ -3262,7 +3433,7 @@ def analyser_commande(texte_utilisateur: str, historique=None, mode="auto") -> d
     messages = [{
         "role": "system",
         "content": (
-            "Tu es iArtios, un agent IA desktop en français fonctionnant sur macOS. "
+            "Tu es iArtios, un agent IA desktop en français fonctionnant sur macOS, Windows et Linux. "
             "Comprends l'intention exprimée librement, même avec des fautes, une phrase familière, "
             "un ordre différent ou une formulation jamais vue. Ne demande jamais à l'utilisateur "
             "d'employer une phrase modèle. Pour chaque demande, appelle exactement l'outil le plus "

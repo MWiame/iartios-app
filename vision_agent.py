@@ -78,8 +78,15 @@ def capture_screen_image():
             except OSError:
                 pass
 
-    import pyautogui
-    return pyautogui.screenshot()
+    # ImageGrab utilise l'API native sous Windows et macOS. Sur Linux avec
+    # session graphique X11, il est également disponible ; PyAutoGUI sert de
+    # secours dans les autres environnements graphiques.
+    try:
+        from PIL import ImageGrab
+        return ImageGrab.grab()
+    except Exception:
+        import pyautogui
+        return pyautogui.screenshot()
 
 
 def normalize_visual_response(text: str) -> str:
@@ -112,12 +119,6 @@ def _execute_visual_task_sync(instruction: str = "") -> str:
     instruction = (instruction or "").strip()
     if not instruction:
         return "Dis-moi ce que je dois regarder ou comprendre à l'écran."
-
-    if sys.platform != "darwin":
-        try:
-            import pyautogui  # noqa: F401
-        except Exception:
-            return "La vision a besoin de pyautogui pour capturer l'écran."
 
     try:
         with warnings.catch_warnings():

@@ -1,12 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
 
 a = Analysis(
     ['/Users/wiame/Desktop/iartios-desk/main.py'],
     pathex=[],
     binaries=[],
-    datas=[('/Users/wiame/Desktop/iartios-desk/newlogo.json', '.'), ('/Users/wiame/Desktop/iartios-desk/loading.json', '.'), ('/Users/wiame/Desktop/iartios-desk/bye.json', '.'), ('/Users/wiame/Desktop/iartios-desk/Success.json', '.'), ('/Users/wiame/Desktop/iartios-desk/succ.json', '.'), ('/Users/wiame/Desktop/iartios-desk/robot.json', '.'), ('/Users/wiame/Desktop/iartios-desk/typing.mp3', '.'), ('/Users/wiame/Desktop/iartios-desk/envoi.mp3', '.'), ('/Users/wiame/Desktop/iartios-desk/Arti.png', '.'), ('/Users/wiame/Desktop/iartios-desk/iartios_theme.json', '.'), ('/Users/wiame/Desktop/iartios-desk/iartios_settings.json', '.'), ('/Users/wiame/Desktop/iartios-desk/assets', 'assets')],
-    hiddenimports=['AVFoundation', 'Vision', 'dispatch', 'Foundation', 'objc'],
+    datas=[('/Users/wiame/Desktop/iartios-desk/newlogo.json', '.'), ('/Users/wiame/Desktop/iartios-desk/loading.json', '.'), ('/Users/wiame/Desktop/iartios-desk/bye.json', '.'), ('/Users/wiame/Desktop/iartios-desk/Success.json', '.'), ('/Users/wiame/Desktop/iartios-desk/succ.json', '.'), ('/Users/wiame/Desktop/iartios-desk/robot.json', '.'), ('/Users/wiame/Desktop/iartios-desk/typing.mp3', '.'), ('/Users/wiame/Desktop/iartios-desk/envoi.mp3', '.'), ('/Users/wiame/Desktop/iartios-desk/Arti.png', '.'), ('/Users/wiame/Desktop/iartios-desk/Attestation_stage.docx', '.'), ('/Users/wiame/Desktop/iartios-desk/iartios_theme.json', '.'), ('/Users/wiame/Desktop/iartios-desk/iartios_settings.json', '.'), ('/Users/wiame/Desktop/iartios-desk/assets', 'assets'), ('/Users/wiame/Desktop/iartios-desk/backend_bin', 'backend_bin')],
+    # OpenCV et MediaPipe sont détectés par les hooks PyInstaller ; aucune
+    # dépendance macOS ne doit être forcée dans un build Windows/Linux.
+    hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -14,6 +17,7 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
@@ -42,13 +46,14 @@ coll = COLLECT(
     upx_exclude=[],
     name='iArtios',
 )
-app = BUNDLE(
-    coll,
-    name='iArtios.app',
-    icon='/Users/wiame/Desktop/iartios-desk/build/iArtios.iconset/icon_512x512@2x.png',
-    bundle_identifier='ai.iartios.desktop.transparent-icon',
-    info_plist={
-        'NSMicrophoneUsageDescription': 'iArtios utilise le microphone uniquement pour transcrire vos commandes vocales.',
-        'NSCameraUsageDescription': 'iArtios utilise la caméra pour suivre votre main en mode Touchless.',
-    },
-)
+if sys.platform == 'darwin':
+    app = BUNDLE(
+        coll,
+        name='iArtios.app',
+        icon='/Users/wiame/Desktop/iartios-desk/build/iArtios.iconset/icon_512x512@2x.png',
+        bundle_identifier='ai.iartios.desktop.transparent-icon',
+        info_plist={
+            'NSMicrophoneUsageDescription': 'iArtios utilise le microphone uniquement pour transcrire vos commandes vocales.',
+            'NSCameraUsageDescription': 'iArtios utilise la caméra pour suivre votre main en mode Touchless.',
+        },
+    )
