@@ -116,6 +116,6 @@ Some features require permissions from the operating system. When prompted, allo
 
 This is an actively evolving personal project. The application targets macOS, Windows and Linux. Automated UI actions can still vary according to the installed applications and each operating system's permissions.
 
-## License
 
-No license has been added yet. All rights reserved unless stated otherwise.
+## License
+All rights reserved. See the [LICENSE](./LICENSE) file for details.
