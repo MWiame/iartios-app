@@ -1,0 +1,108 @@
+name: Build iArtios
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*.*.*'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-latest
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout frontend
+        uses: actions/checkout@v4
+
+      - name: Checkout backend
+        uses: actions/checkout@v4
+        with:
+          repository: MWiame/iartios-backend
+          token: ${{ secrets.BACKEND_REPO_TOKEN }}
+          path: backend-src
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install backend dependencies
+        working-directory: backend-src
+        run: pip install -r requirements.txt python-dotenv pyinstaller
+
+      - name: Write backend .env
+        working-directory: backend-src
+        run: |
+          cat > .env << EOF
+          IARTIOS_SMTP_EMAIL=${{ secrets.IARTIOS_SMTP_EMAIL }}
+          IARTIOS_SMTP_APP_PASSWORD=${{ secrets.IARTIOS_SMTP_APP_PASSWORD }}
+          IARTIOS_GOOGLE_CLIENT_ID=${{ secrets.IARTIOS_GOOGLE_CLIENT_ID }}
+          IARTIOS_GOOGLE_CLIENT_SECRET=${{ secrets.IARTIOS_GOOGLE_CLIENT_SECRET }}
+          EOF
+
+      - name: Build backend executable (mac/linux)
+        if: matrix.platform != 'windows'
+        working-directory: backend-src
+        run: pyinstaller --name iartios-backend --onefile --console --add-data ".env:." app.py
+
+      - name: Build backend executable (windows)
+        if: matrix.platform == 'windows'
+        working-directory: backend-src
+        run: pyinstaller --name iartios-backend --onefile --console --add-data ".env;." app.py
+
+      - name: Copy backend into frontend
+        run: |
+          mkdir -p backend_bin
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            cp backend-src/dist/iartios-backend.exe backend_bin/
+          else
+            cp backend-src/dist/iartios-backend backend_bin/
+          fi
+
+      - name: Install frontend dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build frontend app
+        run: pyinstaller --noconfirm --distpath packaged build/iArtios.spec
+
+      - name: Package macOS build
+        if: matrix.platform == 'macos'
+        run: |
+          cd packaged
+          zip -r ../iArtios-macOS.zip iArtios.app
+
+      - name: Package Windows build
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path packaged\iArtios -DestinationPath iArtios-Windows.zip
+
+      - name: Package Linux build
+        if: matrix.platform == 'linux'
+        run: |
+          cd packaged
+          zip -r ../iArtios-Linux.zip iArtios
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iArtios-${{ matrix.platform }}
+          path: iArtios-*.zip
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: iArtios-*.zip
