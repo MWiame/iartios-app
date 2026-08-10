@@ -3,7 +3,8 @@ __pycache__/
 *.pyc
 .DS_Store
 venv/
-build/
+build/iArtios/
+build/pyinstaller/
 dist/
 packaged/
 backend_bin/
